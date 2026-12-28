@@ -1,0 +1,377 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		100000010000000000000001 /* Catalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000010000000000000001 /* Catalog.swift */; };
+		100000020000000000000001 /* DomainProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000020000000000000001 /* DomainProbe.swift */; };
+		100000030000000000000001 /* DomainSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000030000000000000001 /* DomainSettingsView.swift */; };
+		100000040000000000000001 /* FilmDetail.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000040000000000000001 /* FilmDetail.swift */; };
+		100000050000000000000001 /* FilmLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000050000000000000001 /* FilmLibrary.swift */; };
+		100000060000000000000001 /* GetAVApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000060000000000000001 /* GetAVApp.swift */; };
+		100000070000000000000001 /* HomeCovers.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000070000000000000001 /* HomeCovers.swift */; };
+		100000080000000000000001 /* HomeTabReselection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000080000000000000001 /* HomeTabReselection.swift */; };
+		100000090000000000000001 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000090000000000000001 /* HomeView.swift */; };
+		100000100000000000000001 /* LibraryTabs.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000100000000000000001 /* LibraryTabs.swift */; };
+		100000110000000000000001 /* ListingDock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000110000000000000001 /* ListingDock.swift */; };
+		100000120000000000000001 /* MediaSessionRelay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000120000000000000001 /* MediaSessionRelay.swift */; };
+		100000130000000000000001 /* Playback.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000130000000000000001 /* Playback.swift */; };
+		100000140000000000000001 /* PlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000140000000000000001 /* PlayerView.swift */; };
+		100000150000000000000001 /* SystemFullscreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000150000000000000001 /* SystemFullscreen.swift */; };
+		100000160000000000000001 /* ThumbnailPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000160000000000000001 /* ThumbnailPreview.swift */; };
+		100000170000000000000001 /* WebSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000170000000000000001 /* WebSession.swift */; };
+		100000180000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 200000180000000000000001 /* Assets.xcassets */; };
+		100000190000000000000001 /* Catalog.js in Resources */ = {isa = PBXBuildFile; fileRef = 200000190000000000000001 /* Catalog.js */; };
+		100000200000000000000001 /* FilmMedia.js in Resources */ = {isa = PBXBuildFile; fileRef = 200000200000000000000001 /* FilmMedia.js */; };
+		100000210000000000000001 /* PlaylistObserver.js in Resources */ = {isa = PBXBuildFile; fileRef = 200000210000000000000001 /* PlaylistObserver.js */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		200000010000000000000001 /* Catalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Catalog.swift; sourceTree = "<group>"; };
+		200000020000000000000001 /* DomainProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DomainProbe.swift; sourceTree = "<group>"; };
+		200000030000000000000001 /* DomainSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DomainSettingsView.swift; sourceTree = "<group>"; };
+		200000040000000000000001 /* FilmDetail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilmDetail.swift; sourceTree = "<group>"; };
+		200000050000000000000001 /* FilmLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilmLibrary.swift; sourceTree = "<group>"; };
+		200000060000000000000001 /* GetAVApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GetAVApp.swift; sourceTree = "<group>"; };
+		200000070000000000000001 /* HomeCovers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeCovers.swift; sourceTree = "<group>"; };
+		200000080000000000000001 /* HomeTabReselection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeTabReselection.swift; sourceTree = "<group>"; };
+		200000090000000000000001 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
+		200000100000000000000001 /* LibraryTabs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryTabs.swift; sourceTree = "<group>"; };
+		200000110000000000000001 /* ListingDock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ListingDock.swift; sourceTree = "<group>"; };
+		200000120000000000000001 /* MediaSessionRelay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaSessionRelay.swift; sourceTree = "<group>"; };
+		200000130000000000000001 /* Playback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Playback.swift; sourceTree = "<group>"; };
+		200000140000000000000001 /* PlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerView.swift; sourceTree = "<group>"; };
+		200000150000000000000001 /* SystemFullscreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemFullscreen.swift; sourceTree = "<group>"; };
+		200000160000000000000001 /* ThumbnailPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThumbnailPreview.swift; sourceTree = "<group>"; };
+		200000170000000000000001 /* WebSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebSession.swift; sourceTree = "<group>"; };
+		200000180000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		200000190000000000000001 /* Catalog.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = Catalog.js; sourceTree = "<group>"; };
+		200000200000000000000001 /* FilmMedia.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = FilmMedia.js; sourceTree = "<group>"; };
+		200000210000000000000001 /* PlaylistObserver.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = PlaylistObserver.js; sourceTree = "<group>"; };
+		200000990000000000000001 /* GetAV.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = GetAV.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		300000010000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				300000020000000000000001 /* GetAV */,
+				300000030000000000000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		300000020000000000000001 /* GetAV */ = {
+			isa = PBXGroup;
+			children = (
+				200000180000000000000001 /* Assets.xcassets */,
+				200000190000000000000001 /* Catalog.js */,
+				200000010000000000000001 /* Catalog.swift */,
+				200000020000000000000001 /* DomainProbe.swift */,
+				200000030000000000000001 /* DomainSettingsView.swift */,
+				200000040000000000000001 /* FilmDetail.swift */,
+				200000050000000000000001 /* FilmLibrary.swift */,
+				200000200000000000000001 /* FilmMedia.js */,
+				200000060000000000000001 /* GetAVApp.swift */,
+				200000070000000000000001 /* HomeCovers.swift */,
+				200000080000000000000001 /* HomeTabReselection.swift */,
+				200000090000000000000001 /* HomeView.swift */,
+				200000100000000000000001 /* LibraryTabs.swift */,
+				200000110000000000000001 /* ListingDock.swift */,
+				200000120000000000000001 /* MediaSessionRelay.swift */,
+				200000130000000000000001 /* Playback.swift */,
+				200000140000000000000001 /* PlayerView.swift */,
+				200000210000000000000001 /* PlaylistObserver.js */,
+				200000150000000000000001 /* SystemFullscreen.swift */,
+				200000160000000000000001 /* ThumbnailPreview.swift */,
+				200000170000000000000001 /* WebSession.swift */,
+			);
+			path = GetAV;
+			sourceTree = "<group>";
+		};
+		300000030000000000000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				200000990000000000000001 /* GetAV.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		400000010000000000000001 /* GetAV */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 700000020000000000000001 /* Build configuration list for PBXNativeTarget "GetAV" */;
+			buildPhases = (
+				500000010000000000000001 /* Sources */,
+				500000020000000000000001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = GetAV;
+			packageProductDependencies = (
+			);
+			productName = GetAV;
+			productReference = 200000990000000000000001 /* GetAV.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		600000010000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = 700000010000000000000001 /* Build configuration list for PBXProject "GetAV" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 300000010000000000000001;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 300000030000000000000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				400000010000000000000001 /* GetAV */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		500000020000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				100000180000000000000001 /* Assets.xcassets in Resources */,
+				100000190000000000000001 /* Catalog.js in Resources */,
+				100000200000000000000001 /* FilmMedia.js in Resources */,
+				100000210000000000000001 /* PlaylistObserver.js in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		500000010000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				100000010000000000000001 /* Catalog.swift in Sources */,
+				100000020000000000000001 /* DomainProbe.swift in Sources */,
+				100000030000000000000001 /* DomainSettingsView.swift in Sources */,
+				100000040000000000000001 /* FilmDetail.swift in Sources */,
+				100000050000000000000001 /* FilmLibrary.swift in Sources */,
+				100000060000000000000001 /* GetAVApp.swift in Sources */,
+				100000070000000000000001 /* HomeCovers.swift in Sources */,
+				100000080000000000000001 /* HomeTabReselection.swift in Sources */,
+				100000090000000000000001 /* HomeView.swift in Sources */,
+				100000100000000000000001 /* LibraryTabs.swift in Sources */,
+				100000110000000000000001 /* ListingDock.swift in Sources */,
+				100000120000000000000001 /* MediaSessionRelay.swift in Sources */,
+				100000130000000000000001 /* Playback.swift in Sources */,
+				100000140000000000000001 /* PlayerView.swift in Sources */,
+				100000150000000000000001 /* SystemFullscreen.swift in Sources */,
+				100000160000000000000001 /* ThumbnailPreview.swift in Sources */,
+				100000170000000000000001 /* WebSession.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		800000010000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 1.0.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		800000020000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 1.0.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		800000030000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = GetAV/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.tanzhenglian.getav.ios;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		800000040000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = GetAV/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.tanzhenglian.getav.ios;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		700000010000000000000001 /* Build configuration list for PBXProject "GetAV" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				800000010000000000000001 /* Debug */,
+				800000020000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		700000020000000000000001 /* Build configuration list for PBXNativeTarget "GetAV" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				800000030000000000000001 /* Debug */,
+				800000040000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 600000010000000000000001 /* Project object */;
+}

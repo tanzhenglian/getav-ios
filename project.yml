@@ -1,0 +1,35 @@
+name: GetAV
+options:
+  bundleIdPrefix: io.github.tanzhenglian
+  deploymentTarget:
+    iOS: "26.0"
+settings:
+  base:
+    SWIFT_VERSION: 5.0
+    MARKETING_VERSION: 1.0.0
+    CURRENT_PROJECT_VERSION: 1
+    TARGETED_DEVICE_FAMILY: "1,2"
+targets:
+  GetAV:
+    type: application
+    platform: iOS
+    sources:
+      - path: GetAV
+        excludes: ["Catalog.js", "FilmMedia.js", "PlaylistObserver.js", "Info.plist"]
+      - path: GetAV/PlaylistObserver.js
+        buildPhase: resources
+      - path: GetAV/FilmMedia.js
+        buildPhase: resources
+      - path: GetAV/Catalog.js
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.tanzhenglian.getav.ios
+        INFOPLIST_FILE: GetAV/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+schemes:
+  GetAV:
+    build:
+      targets:
+        GetAV: all
