@@ -16,7 +16,39 @@
   const pathHLS = url => /\.m3u8$/i.test(new URL(url).pathname);
   const otherFile = /\.(?:m4s|ts|mp4|aac|mp3|png|jpe?g|gif|webp|svg|woff2?|css|js|vtt|key)$/i;
 
-  function remember(url, requested, type, prefix) {
+  function parseMasterVariants(text, base) {
+    const raw = [];
+    let pending = null;
+    for (const lineRaw of text.split(/\r?\n/)) {
+      const line = lineRaw.trim();
+      if (!line) continue;
+      if (line.startsWith("#EXT-X-STREAM-INF:")) {
+        const bw = Number(line.match(/BANDWIDTH=(\d+)/i)?.[1] || 0);
+        const res = line.match(/RESOLUTION=(\d+)x(\d+)/i);
+        const width = res ? Number(res[1]) : 0;
+        const height = res ? Number(res[2]) : 0;
+        const name = line.match(/NAME="([^"]+)"/i)?.[1] || "";
+        pending = {bandwidth: bw, width, height, name};
+        continue;
+      }
+      if (line.startsWith("#")) continue;
+      if (pending) {
+        const u = webURL(line, base);
+        if (u) raw.push({url: u, bandwidth: pending.bandwidth, width: pending.width, height: pending.height, name: pending.name});
+        pending = null;
+      }
+    }
+    if (!raw.length) return [];
+    const byKey = new Map();
+    for (const item of raw) {
+      const key = item.height > 0 ? "h:" + item.height : "u:" + item.url;
+      const existing = byKey.get(key);
+      if (!existing || item.bandwidth > existing.bandwidth) byKey.set(key, item);
+    }
+    return [...byKey.values()].sort((a, b) => (b.height - a.height) || (b.bandwidth - a.bandwidth));
+  }
+
+  function remember(url, requested, type, prefix, extraVariants) {
     url = webURL(url);
     if (!url) return;
     const text = (prefix || "").replace(/^\uFEFF/, "");
@@ -48,11 +80,22 @@
         if (mediaOrigins.size < 32) mediaOrigins.add(new URL(resource).origin);
       }
     }
+    const parsedVariants = Array.isArray(extraVariants) && extraVariants.length
+      ? extraVariants
+      : (hlsBody && !/#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO/i.test(text)
+          ? parseMasterVariants(text.split(/\r?\n/).slice(0, -1).join("\n"), url)
+          : []);
+    const variants = parsedVariants.length ? parsedVariants : (previous?.variants || []);
+    for (const v of variants) {
+      try {
+        if (mediaOrigins.size < 32) mediaOrigins.add(new URL(v.url).origin);
+      } catch {}
+    }
     if (manifests.size >= 48 && !previous) manifests.delete(manifests.keys().next().value);
     manifests.set(url, {url, requested: webURL(requested, document.baseURI) || previous?.requested || url,
       body: hlsBody || !!previous?.body, typed: isHLS(type) || !!previous?.typed,
       protected: !!previous?.protected || /^#EXT-X-(?:SESSION-)?KEY:.*(?:skd:\/\/|KEYFORMAT="(?!identity")[^"]+")/im.test(text),
-      children: [...children], mediaOrigins: [...mediaOrigins]});
+      children: [...children], mediaOrigins: [...mediaOrigins], variants});
   }
 
   function eligible(url, type, size) {
@@ -139,5 +182,30 @@
       }).observe({type: "resource", buffered: true});
     } catch { /* Fetch and XHR observation are independent of resource timing. */ }
   }
+  const originalCreateObjectURL = URL.createObjectURL;
+  if (originalCreateObjectURL) {
+    URL.createObjectURL = function(obj) {
+      const blobURL = originalCreateObjectURL.apply(this, arguments);
+      try {
+        if (obj instanceof Blob && obj.size > 0 && obj.size <= 512 * 1024) {
+          const blobType = String(obj.type || "").toLowerCase();
+          if (!blobType || isHLS(blobType) || /^(?:text\/plain|application\/(?:octet-stream|binary)|binary\/octet-stream)(?:\s*;|$)/i.test(blobType)) {
+            obj.text().then(raw => {
+              const text = (raw || "").replace(/^\uFEFF/, "");
+              if (!/^#EXTM3U(?:\r?\n|$)/.test(text)) return;
+              const variants = parseMasterVariants(text, document.baseURI);
+              if (!variants.length) return;
+              const best = variants[0];
+              const isProtected = /^#EXT-X-(?:SESSION-)?KEY:.*(?:skd:\/\/|KEYFORMAT="(?!identity")[^"]+")/im.test(text);
+              const marker = isProtected ? "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,KEYFORMAT=\"com.apple.streamingkeydelivery\"\n" : "#EXTM3U\n";
+              remember(best.url, best.url, "application/vnd.apple.mpegurl", marker, variants);
+            }).catch(() => {});
+          }
+        }
+      } catch { /* Observing synthesized playlist Blobs must never affect playback. */ }
+      return blobURL;
+    };
+  }
+
   Object.defineProperty(window, "__missavObservedHLS", {value: () => [...manifests.values()]});
 })();

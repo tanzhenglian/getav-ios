@@ -336,6 +336,10 @@ private struct ProbeStatusBadge: View {
                 Text("需要验证")
                     .font(.caption2)
                     .foregroundStyle(.orange)
+            case .rateLimited:
+                Text("访问受限")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
             case .invalidPage:
                 Text("页面异常")
                     .font(.caption2)

@@ -144,7 +144,10 @@
     const roots = pool.filter(r => !children.has(r.url) && !children.has(r.requested) && !aliases.has(r.url));
     if (roots.length === 1) return roots[0];
     if (roots.length) {
-      const named = roots.filter(r => /\/(?:master|playlist|index|multivariant)\.m3u8$/i.test(new URL(r.url).pathname));
+      const named = roots.filter(r =>
+        (Array.isArray(r.variants) && r.variants.length > 0) ||
+        /\/(?:master|playlist|index|multivariant)\.m3u8$/i.test(new URL(r.url).pathname)
+      );
       if (named.length >= 1) return named[named.length - 1];
       return roots[roots.length - 1];
     }
@@ -160,9 +163,13 @@
       return collectSubtitles(main);
     },
     inspect(records, stage) {
+    if (!document.querySelector("video, media-player, [data-media-player], .vds-video-layout, #player, [data-player], .plyr") &&
+        /IP_BANNED|访问已被临时封禁|訪問已被臨時封禁|directory_scrape_burst/i.test((document.body?.innerText || "").slice(0, 16384))) {
+      return {kind: "ipBanned"};
+    }
     if (document.querySelector("#challenge-running, #challenge-stage") ||
         [...document.querySelectorAll('dialog[open], [role="dialog"][aria-modal="true"], .fixed.inset-0')]
-          .some(el => el.getClientRects().length && /\b18\b|age verification|安全验证|安全驗證|verify you are human/i.test(el.textContent))) {
+          .some(el => el.getClientRects().length && /(?:年满|年滿|满|滿|over|aged?)\s*(?:18|21)|(?:18|21)\s*(?:岁|歲|\+)|age verification|年龄验证|年齡驗證|安全验证|安全驗證|verify you are human/i.test(el.textContent))) {
       return {kind: "gate"};
     }
 
@@ -232,6 +239,23 @@
           }
         }
       }
+      const variants = [];
+      if (chosen && Array.isArray(chosen.variants)) {
+        for (const item of chosen.variants) {
+          const variantURL = mediaURL(item?.url);
+          if (!variantURL) continue;
+          const width = Number(item.width || 0);
+          const height = Number(item.height || 0);
+          const bandwidth = Number(item.bandwidth || 0);
+          const name = typeof item.name === "string" ? item.name.trim() : "";
+          const label = height >= 2160
+            ? "4K (2160p)"
+            : (height > 0 ? `${height}p` : (name || (bandwidth > 0 ? `${Math.round(bandwidth / 1000)}kbps` : "默认")));
+          playlists.add(variantURL);
+          origins.add(new URL(variantURL).origin);
+          variants.push({url: variantURL, label, width, height, bandwidth});
+        }
+      }
       for (const e of observed) {
         const u = mediaURL(e.name);
         if (u && /\.(?:m3u8|m4s|mp4|ts|aac|vtt)$/i.test(new URL(u).pathname)) origins.add(new URL(u).origin);
@@ -245,7 +269,8 @@
         cors: !!chosen || (main && main.crossOrigin !== null),
         origins: [...origins],
         playlists: [...playlists],
-        subtitles: collectSubtitles(main)
+        subtitles: collectSubtitles(main),
+        variants
       };
     }
 

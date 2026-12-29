@@ -139,10 +139,7 @@ final class FilmLibrary: ObservableObject {
         func updated(_ film: Film) -> Film {
             guard let current = incoming[film.libraryKey] else { return film }
             var result = film
-            if current.title != current.code { result.title = current.title }
-            if result.cover == nil, let cover = current.cover { result.cover = cover }
-            result.badges = current.badges
-            result.duration = current.duration
+            _ = result.merge(from: current)
             return result
         }
         let saved = favorites.map(updated)

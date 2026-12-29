@@ -70,17 +70,20 @@
   };
 
   const hasSiteContent = !!d.querySelector(
-    'a[href*="/videos/"], .thumbnail, [data-video-id], video, #player, [data-player], .plyr, media-player, [data-media-player], .vds-video-layout'
+    'a[href*="/videos/"], .thumbnail, [data-video-id], video, #player, [data-player], .plyr, media-player, [data-media-player], .vds-video-layout, main a[href*="/stars/"], main a[href*="/genres/"], main a[href*="/studios/"], main a[href*="/series/"], main a[href*="/codes/"], main a[href*="/directors/"]'
   );
   const challengeSelectors = [
     "#challenge-stage", "#challenge-running", "#challenge-form", "#turnstile-wrapper",
     '[id^="cf-chl"]', '[class*="cf-chl"]', 'input[name="cf-turnstile-response"]', ".cf-turnstile",
-    'iframe[src*="challenges.cloudflare.com"]', 'script[src*="/cdn-cgi/challenge-platform/"]',
-    'script[src*="challenges.cloudflare.com"]', 'meta[http-equiv="refresh" i][content*="__cf_chl"]'
+    'iframe[src*="challenges.cloudflare.com"]', 'meta[http-equiv="refresh" i][content*="__cf_chl"]'
   ].join(",");
   const challengeTitle = /^(?:just a moment|attention required|one more step|请稍候|請稍候|安全验证|安全驗證|正在进行安全验证|正在進行安全驗證)/i;
   const challengeCopy = /正在进行安全验证|正在進行安全驗證|验证您是真人|驗證您是真人|确认您是真人|確認您是真人|verify you are human|performing security verification|checking if the site connection is secure|checking your browser|enable javascript and cookies to continue|needs to review the security of your connection/i;
+  const ipBannedCopy = /IP_BANNED|访问已被临时封禁|訪問已被臨時封禁|directory_scrape_burst/i;
   const bodyCopy = !hasSiteContent ? compact(textOf(d.body)).slice(0, 1200) : "";
+  if (!hasSiteContent && ipBannedCopy.test(bodyCopy)) {
+    return JSON.stringify({films: [], ipBanned: true});
+  }
 
   function measureGateRect() {
     if (isInert) return null;
@@ -116,7 +119,7 @@
         if (isInert && el.closest("[x-show]") && !el.matches("#challenge-running, dialog[open]")) return false;
         const text = compact(el.textContent);
         if (/搜番号|热门搜索|按 ESC 关闭/i.test(text)) return false;
-        return visible(el) && /\b18\b|age verification|年满18|年龄验证|年齡驗證|verify you are human|安全验证|安全驗證/i.test(text);
+        return visible(el) && /(?:年满|年滿|满|滿|over|aged?)\s*(?:18|21)|(?:18|21)\s*(?:岁|歲|\+)|age verification|年龄验证|年齡驗證|verify you are human|安全验证|安全驗證/i.test(text);
       })) {
     return JSON.stringify({films: [], gate: true, gateRect: measureGateRect()});
   }
@@ -610,6 +613,7 @@
     const filmHeading = [...root.querySelectorAll("h1")].find(h => !h.closest(chrome) && visible(h));
     const actors = new Map();
     const tags = new Map();
+    const seenTagNames = new Set();
     const actorPath = /\/(?:stars|actresses|actors|performers)\/(?!rankings?\/?$)[^/]+\/?$/i;
     const tagPath = /\/(?:genres|tags|categories|studios|makers|series|codes|directors|publishers)\/[^/]+\/?$/i;
 
@@ -627,7 +631,11 @@
       if (isActor) {
         actors.set(u.href, {name, url: u.href});
       } else {
-        tags.set(u.href, {name, url: u.href});
+        const normName = name.toLowerCase();
+        if (!tags.has(u.href) && !seenTagNames.has(normName)) {
+          seenTagNames.add(normName);
+          tags.set(u.href, {name, url: u.href});
+        }
       }
     }
 
@@ -746,7 +754,7 @@
     }
   }
 
-  const emptyMessage = /^(?:(?:未有|[没沒]有|[暂暫]?[无無])(?:[记記纪紀][录錄]|[资資]料)|(?:没有|沒有|未找到|找不到).{0,24}(?:[结結]果|影片|视频|視頻)|[暂暫]?[无無](?:相[关關]|更多|搜索|符合(?:[条條]件)的?)?(?:[结結]果|影片|视频|視頻)|no (?:search )?(?:results|videos|movies|records)(?: found)?|0 results)[。.!！]?$/i;
+  const emptyMessage = /^(?:(?:未有|[没沒]有|[暂暫]?[无無])(?:[记記纪紀][录錄]|[资資]料)|(?:没有|沒有|未找到|找不到).{0,24}(?:[结結]果|影片|视频|視頻|作品)|[暂暫]?[无無](?:相[关關]|更多|搜索|符合(?:[条條]件)的?)?(?:[结結]果|影片|视频|視頻|作品)|(?:该演员|該演員|此演员|此演員|当前|當前)?(?:暂未|暫未|尚未|还未|還未)(?:收录|收錄)(?:任何)?(?:作品|影片|视频|視頻)|no (?:search )?(?:results|videos|movies|works|records)(?: found)?|0 results)[。.!！]?$/i;
   const empty = !items.size && hasVisibleEmptyText(root, emptyMessage);
   const params = new URLSearchParams(loc.search);
   const isSearch = mode === "listing" && (/\/search(?:\/|$)/i.test(loc.pathname) || params.has("q") || params.has("keyword"));

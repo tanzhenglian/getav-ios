@@ -5,6 +5,7 @@ import WebKit
 func runSuite() async {
     let repoRoot = "/Users/tanzhenglian/.gemini/antigravity/scratch/getav-ios"
     let catalogJS = try! String(contentsOfFile: "\(repoRoot)/GetAV/Catalog.js", encoding: .utf8)
+    let playlistObserverJS = try! String(contentsOfFile: "\(repoRoot)/GetAV/PlaylistObserver.js", encoding: .utf8)
     let filmMediaJS = try! String(contentsOfFile: "\(repoRoot)/GetAV/FilmMedia.js", encoding: .utf8)
 
     let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 780))
@@ -209,7 +210,371 @@ func runSuite() async {
     ) as! Bool
     precondition(unmuted, "setAllowAudio(true) failed to unmute media element")
 
-    print("[PASS] GetAV Catalog.js & FilmMedia.js WebKit regression suite (all 7 groups)")
+    // 8. Synthesized #EXTM3U Blob master playlist with /index.txt variants -> pick highest quality & expose all variants
+    let blobWebView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
+    let blobHTML = """
+    <html><body>
+      <div data-media-player=""><video playsinline></video></div>
+    </body></html>
+    """
+    blobWebView.loadHTMLString(blobHTML, baseURL: URL(string: "https://getav.ws/zh/videos/dldss-590"))
+    try? await Task.sleep(for: .milliseconds(350))
+    _ = try! await blobWebView.callAsyncJavaScript("\(playlistObserverJS)\nreturn true;", arguments: [:], in: nil, contentWorld: .page)
+    _ = try! await blobWebView.callAsyncJavaScript("\(filmMediaJS)\nreturn true;", arguments: [:], in: nil, contentWorld: .defaultClient)
+    _ = try! await blobWebView.callAsyncJavaScript(
+        """
+        const m3u8 = [
+          '#EXTM3U',
+          '#EXT-X-VERSION:3',
+          '#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=426x240,NAME="240p"',
+          'https://static.worldstatic.com/cdn/assets/deliveries/v2/q240/index.txt?t=1',
+          '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,NAME="720p"',
+          'https://static.worldstatic.com/cdn/assets/deliveries/v2/q720/index.txt?t=2',
+          '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,NAME="1080p"',
+          'https://static.worldstatic.com/cdn/assets/deliveries/v2/q1080/index.txt?t=3',
+          '#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=854x480,NAME="480p"',
+          'https://static.worldstatic.com/cdn/assets/deliveries/v2/q480/index.txt?t=4'
+        ].join('\\n');
+        const url = URL.createObjectURL(new Blob([m3u8], {type: 'application/x-mpegurl'}));
+        document.querySelector('video').src = url;
+        await new Promise(r => setTimeout(r, 80));
+        return true;
+        """,
+        arguments: [:],
+        in: nil,
+        contentWorld: .page
+    )
+    let blobRecords = try! await blobWebView.evaluateJavaScript("window.__missavObservedHLS()", in: nil, contentWorld: .page) as! [[String: Any]]
+    let blobInspect = try! await blobWebView.callAsyncJavaScript(
+        "return window.missavFilm.inspect(records, 'load');",
+        arguments: ["records": blobRecords],
+        in: nil,
+        contentWorld: .defaultClient
+    ) as! [String: Any]
+    precondition((blobInspect["kind"] as? String) == "media", "Synthesized #EXTM3U Blob failed to resolve: \(blobInspect)")
+    precondition((blobInspect["url"] as? String) == "https://static.worldstatic.com/cdn/assets/deliveries/v2/q1080/index.txt?t=3",
+                 "Expected highest quality 1080p variant by default, got: \(blobInspect)")
+    let variantLabels = (blobInspect["variants"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }
+    precondition(variantLabels == ["1080p", "720p", "480p", "240p"], "Unexpected variant order: \(variantLabels)")
+
+    // 8b. Multi-root manifest competition: newer synthesized Blob index.txt with variants must win over an earlier playlist.m3u8
+    let competingRecords: [[String: Any]] = [[
+        "url": "https://cdn.other.example/early/playlist.m3u8",
+        "requested": "https://cdn.other.example/early/playlist.m3u8",
+        "body": true,
+        "typed": true,
+        "protected": false,
+        "children": [String](),
+        "mediaOrigins": [String](),
+        "variants": [[String: Any]]()
+    ]] + blobRecords
+    let competingInspect = try! await blobWebView.callAsyncJavaScript(
+        "return window.missavFilm.inspect(records, 'load');",
+        arguments: ["records": competingRecords],
+        in: nil,
+        contentWorld: .defaultClient
+    ) as! [String: Any]
+    precondition((competingInspect["url"] as? String) == "https://static.worldstatic.com/cdn/assets/deliveries/v2/q1080/index.txt?t=3",
+                 "Newer Blob index.txt variant should win over earlier playlist.m3u8: \(competingInspect)")
+
+    // 9. GetAV 21+ age-verification dialog must return gate in both FilmMedia.js and Catalog.js
+    let ageGateWebView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
+    let ageGateHTML = """
+    <html><body>
+      <div class="fixed inset-0" style="width:390px;height:700px;">
+        <button>我已年满 21 岁 - 进入</button>
+      </div>
+    </body></html>
+    """
+    ageGateWebView.loadHTMLString(ageGateHTML, baseURL: URL(string: "https://getav.ws/zh/videos/dldss-590"))
+    try? await Task.sleep(for: .milliseconds(350))
+    _ = try! await ageGateWebView.callAsyncJavaScript("\(filmMediaJS)\nreturn true;", arguments: [:], in: nil, contentWorld: .defaultClient)
+    let ageGateInspect = try! await ageGateWebView.callAsyncJavaScript(
+        "return window.missavFilm.inspect([], 'load');",
+        arguments: [:],
+        in: nil,
+        contentWorld: .defaultClient
+    ) as! [String: Any]
+    precondition((ageGateInspect["kind"] as? String) == "gate", "21+ age gate not detected in FilmMedia.js: \(ageGateInspect)")
+    let catalogAgeGate = await runInert(ageGateHTML, mode: "home", href: "https://getav.live/zh")
+    precondition((catalogAgeGate["gate"] as? Bool) == true, "21+ age gate not detected in Catalog.js: \(catalogAgeGate)")
+
+    // 10. Actors /api/stars JSON decoding, avatar URL resolution & Pinyin A-Z surname grouping/search logic
+    let starsJSON = """
+    {
+      "success": true,
+      "data": {
+        "stars": [
+          { "id": "440", "name": "三上悠亚", "originalName": "三上悠亜", "avatar": null, "localAvatar": "/images/avatars/440_f520ad41.avif" },
+          { "id": "102", "name": "桥本有菜", "originalName": "橋本ありな", "avatar": "https://cdn.example.com/a.jpg", "localAvatar": null },
+          { "id": "88", "name": "河北彩花", "originalName": "河北彩花", "avatar": null, "localAvatar": "/images/avatars/88.avif" },
+          { "id": "77", "name": "123测试", "originalName": null, "avatar": null, "localAvatar": null }
+        ],
+        "pagination": { "page": 1, "limit": 100, "total": 9445, "totalPages": 95 }
+      }
+    }
+    """
+    struct StarsResp: Decodable {
+        struct Payload: Decodable {
+            struct Star: Decodable { let id: String; let name: String; let localAvatar: String?; let avatar: String? }
+            struct Page: Decodable { let page: Int; let limit: Int; let total: Int; let totalPages: Int }
+            let stars: [Star]
+            let pagination: Page
+        }
+        let data: Payload
+    }
+    let decodedStars = try! JSONDecoder().decode(StarsResp.self, from: Data(starsJSON.utf8))
+    precondition(decodedStars.data.stars.count == 4 && decodedStars.data.pagination.total == 9445, "Stars JSON decode failed")
+    func surnameLetter(_ name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let m = trimmed.applyingTransform(.mandarinToLatin, reverse: false) ?? trimmed
+        let l = m.applyingTransform(.toLatin, reverse: false) ?? m
+        let s = (l.applyingTransform(.stripDiacritics, reverse: false) ?? l).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if let first = s.first, first >= "A", first <= "Z" { return String(first) }
+        return "#"
+    }
+    precondition(surnameLetter("三上悠亚") == "S", "Expected S for 三上悠亚")
+    precondition(surnameLetter("桥本有菜") == "Q", "Expected Q for 桥本有菜")
+    precondition(surnameLetter("河北彩花") == "H", "Expected H for 河北彩花")
+    precondition(surnameLetter("123测试") == "#", "Expected # for 123测试")
+    let tradQuery = "橋本".applyingTransform(StringTransform(rawValue: "Hant-Hans"), reverse: false) ?? ""
+    precondition("桥本有菜".contains(tradQuery), "Traditional->Simplified match failed: \(tradQuery)")
+
+    // 11. Directory pages (/zh/stars, /zh/genres) carrying Cloudflare passive challenge-platform script must NOT trigger false gate
+    let starsWithPassiveCF = """
+    <html><head>
+      <title>日本AV演员大全 | GetAV</title>
+      <script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>
+    </head><body><main>
+      <div class="fixed inset-0"><button>18-24</button><button>25-29</button></div>
+      <ul>
+        <li>
+          <a href="https://getav.live/zh/stars/440">
+            <img src="https://static.worldstatic.com/images/avatars/440.avif" alt="三上悠亚" />
+            <h4>三上悠亚</h4>
+          </a>
+        </li>
+      </ul>
+    </main></body></html>
+    """
+    let passiveCFRes = await runInert(starsWithPassiveCF, mode: "actors", href: "https://getav.live/zh/stars")
+    precondition((passiveCFRes["gate"] as? Bool) != true, "Passive CF script on /zh/stars falsely triggered gate: \(passiveCFRes)")
+    let passiveCFDir = passiveCFRes["directory"] as? [[String: Any]] ?? []
+    precondition(passiveCFDir.count == 1 && (passiveCFDir[0]["name"] as? String) == "三上悠亚", "Expected extracted actor on /zh/stars: \(passiveCFRes)")
+
+    // 11b. Slow-streaming or empty search page carrying Cloudflare precursor script must NOT trigger false gate
+    let emptyWithPrecursor = """
+    <html><head>
+      <title>搜索结果 | GetAV</title>
+      <script src="https://getav.ws/cdn-cgi/challenge-platform/scripts/precursor/main.js?ray=abc"></script>
+    </head><body><main><p>暂无相关影片</p></main></body></html>
+    """
+    let emptyPrecursorRes = await runInert(emptyWithPrecursor, mode: "listing", href: "https://getav.ws/zh/search?q=nope")
+    precondition((emptyPrecursorRes["gate"] as? Bool) != true, "Precursor script on empty search page falsely triggered gate: \(emptyPrecursorRes)")
+
+    // 12. FilmMedia.js tightened age-gate regex must NOT false-trigger on numeric filter ranges like "18-24"
+    let filmNumericKind = try! await playerWebView.callAsyncJavaScript(
+        """
+        const overlay = document.createElement('div');
+        overlay.className = 'fixed inset-0';
+        overlay.style.cssText = 'position:fixed;inset:0;width:320px;height:400px;';
+        overlay.textContent = '18-24 25-29';
+        document.body.appendChild(overlay);
+        const result = window.missavFilm.inspect([], 0);
+        overlay.remove();
+        return result && result.kind ? String(result.kind) : '';
+        """,
+        arguments: [:],
+        in: nil,
+        contentWorld: .defaultClient
+    ) as! String
+    precondition(filmNumericKind != "gate", "Numeric 18-24 overlay falsely triggered FilmMedia gate: \(filmNumericKind)")
+
+    // 13. Compile and execute REAL production Swift models from FilmListingFilters.swift, ActorsDirectoryView.swift & MediaSessionRelay.swift
+    let filterSource = try! String(contentsOfFile: "\(repoRoot)/GetAV/FilmListingFilters.swift", encoding: .utf8)
+    let actorsSource = try! String(contentsOfFile: "\(repoRoot)/GetAV/ActorsDirectoryView.swift", encoding: .utf8)
+    let relaySource = try! String(contentsOfFile: "\(repoRoot)/GetAV/MediaSessionRelay.swift", encoding: .utf8)
+
+    guard let filterSplit = filterSource.range(of: "struct FilmListingFilterBar: View") else {
+        fatalError("Could not locate FilmListingFilterBar boundary in FilmListingFilters.swift")
+    }
+    let filterModels = String(filterSource[..<filterSplit.lowerBound])
+        .replacingOccurrences(of: "import SwiftUI", with: "import Foundation")
+
+    guard let actorsStart = actorsSource.range(of: "enum ActorGender"),
+          let actorsEnd = actorsSource.range(of: "    @MainActor\n    static func fetchPage(") else {
+        fatalError("Could not locate model boundaries in ActorsDirectoryView.swift")
+    }
+    let actorsModels = String(actorsSource[actorsStart.lowerBound..<actorsEnd.lowerBound]) + "\n}\n"
+
+    guard let relayOrderStart = relaySource.range(of: "    static func orderMasterVariantsFastStartFirst("),
+          let relayOrderEnd = relaySource.range(of: "    private func sendHeaders(") else {
+        fatalError("Could not locate orderMasterVariantsFastStartFirst boundary in MediaSessionRelay.swift")
+    }
+    let relayOrderingModel = "enum RelayOrderingProbe {\n" + String(relaySource[relayOrderStart.lowerBound..<relayOrderEnd.lowerBound]) + "\n}\n"
+
+    let harness = """
+    import Foundation
+    import os
+
+    struct CatalogLink: Codable, Hashable, Identifiable, Sendable {
+        var name: String
+        let url: URL
+        var portrait: URL? = nil
+        var id: URL { url }
+    }
+
+    \(filterModels)
+
+    \(actorsModels)
+
+    \(relayOrderingModel)
+
+    // --- Real production MediaSessionRelay fast-start 480p-first (never 240p) ordering test ---
+    let rawMaster = [
+        "#EXTM3U",
+        "#EXT-X-STREAM-INF:BANDWIDTH=1400000,RESOLUTION=1920x1080",
+        "http://127.0.0.1:9999/t/1080.m3u8",
+        "#EXT-X-STREAM-INF:BANDWIDTH=850000,RESOLUTION=1280x720",
+        "http://127.0.0.1:9999/t/720.m3u8",
+        "#EXT-X-STREAM-INF:BANDWIDTH=450000,RESOLUTION=854x480",
+        "http://127.0.0.1:9999/t/480.m3u8",
+        "#EXT-X-STREAM-INF:BANDWIDTH=180000,RESOLUTION=426x240",
+        "http://127.0.0.1:9999/t/240.m3u8"
+    ]
+    let fastStartMaster = RelayOrderingProbe.orderMasterVariantsFastStartFirst(rawMaster)
+    let orderedURIs = fastStartMaster.filter { $0.hasPrefix("http://") }
+    precondition(orderedURIs == ["http://127.0.0.1:9999/t/480.m3u8", "http://127.0.0.1:9999/t/720.m3u8", "http://127.0.0.1:9999/t/1080.m3u8", "http://127.0.0.1:9999/t/240.m3u8"], "Expected 480p-first order avoiding 240p, got \\(orderedURIs)")
+
+    // --- Real production FilmListingFilterState & ListingFilterContext tests ---
+    let searchURL = URL(string: "https://getav.live/zh/search?q=SSIS&page=3&is4k=1&subMode=all&year=threeMonths")!
+    let searchCtx = ListingFilterContext.resolve(from: searchURL)!
+    precondition(searchCtx == .search, "Expected .search context")
+    var parsedSearch = FilmListingFilterState.parse(from: searchURL, context: searchCtx)
+    precondition(parsedSearch.is4K && parsedSearch.subtitles && parsedSearch.subtitleMode == .all, "Search filter parse failed")
+    precondition(parsedSearch.year == "threeMonths", "Relative year parse failed")
+    let searchTags = parsedSearch.activeTags(for: searchCtx).map(\\.title)
+    precondition(searchTags.contains("近 3 个月"), "Expected Chinese label for threeMonths, got \\(searchTags)")
+    precondition(!searchTags.contains("threeMonths年"), "Raw English year tag leaked: \\(searchTags)")
+    precondition(FilmListingFilterState.yearDisplayTitle("month") == "近 1 个月")
+    precondition(FilmListingFilterState.yearDisplayTitle("rollingYear") == "近 1 年")
+    precondition(FilmListingFilterState.yearDisplayTitle("older") == "更早")
+    precondition(FilmListingFilterState.yearDisplayTitle("2025") == "2025年")
+
+    parsedSearch.sort = "popular"
+    parsedSearch.censorship = .censored
+    parsedSearch.solo = true
+    parsedSearch.duration = .medium
+    parsedSearch.year = "2025"
+    let builtSearch = parsedSearch.applying(to: searchURL, context: searchCtx)
+    let searchQ = Dictionary(uniqueKeysWithValues: (URLComponents(url: builtSearch, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+    precondition(searchQ["q"] == "SSIS", "Search q lost: \\(searchQ)")
+    precondition(searchQ["page"] == nil, "page not cleared: \\(searchQ)")
+    precondition(searchQ["is4k"] == nil && searchQ["4k"] == "1", "Canonical 4k expected: \\(searchQ)")
+    precondition(searchQ["sort"] == "popular" && searchQ["censorship"] == "censored" && searchQ["solo"] == "1")
+    precondition(searchQ["sub"] == "1" && searchQ["subMode"] == "all" && searchQ["duration"] == "medium" && searchQ["year"] == "2025")
+
+    // Context sanitization: /zh/censored hides censorship & uc; /zh/subtitle hides sub & supports type
+    let censoredURL = URL(string: "https://getav.live/zh/censored?source=uc&censorship=uncensored&uc=1&4k=1")!
+    let censoredCtx = ListingFilterContext.resolve(from: censoredURL)!
+    let censoredState = FilmListingFilterState.parse(from: censoredURL, context: censoredCtx)
+    precondition(censoredState.censoredSource == .aiUncensored && censoredState.censorship == .all && !censoredState.aiUncensored && censoredState.is4K)
+    let builtCensored = censoredState.applying(to: censoredURL, context: censoredCtx).absoluteString
+    precondition(builtCensored.contains("source=uc") && builtCensored.contains("4k=1") && !builtCensored.contains("censorship=") && !builtCensored.contains("uc=1"))
+
+    // --- Real production ActorDirectoryCache.merge, ActorDirectoryIndex & StarsAPIClient tests ---
+    let existing = [
+        ActorDirectoryCache.Item(id: "A", name: "三上悠亚", avatar: "/old-a.jpg"),
+        ActorDirectoryCache.Item(id: "B", name: "桥本有菜", avatar: "/old-b.jpg"),
+        ActorDirectoryCache.Item(id: "C", name: "河北彩花", avatar: "/old-c.jpg")
+    ]
+    let incoming = [
+        ActorDirectoryCache.Item(id: "B", name: "桥本有菜", avatar: "/new-b.jpg"),
+        ActorDirectoryCache.Item(id: "D", name: "新有菜", avatar: "/new-d.jpg"),
+        ActorDirectoryCache.Item(id: "A", name: "三上悠亚", avatar: nil)
+    ]
+    let ranked = ActorDirectoryCache.merge(existing: existing, incoming: incoming, prependNew: true, reorderIncomingFirst: true)
+    precondition(ranked.items.map(\\.id) == ["B", "D", "A", "C"], "Expected ranked order [B, D, A, C], got \\(ranked.items.map(\\.id))")
+    precondition(ranked.insertedCount == 1 && ranked.updatedCount == 1, "Expected 1 insert & 1 update, got \\(ranked)")
+    precondition(ranked.items.first(where: { $0.id == "A" })?.avatar == "/old-a.jpg", "Nil incoming avatar must keep existing avatar")
+    precondition(ranked.items.first(where: { $0.id == "B" })?.avatar == "/new-b.jpg", "Non-empty incoming avatar must update")
+
+    // Pure rank swap (0 inserts, 0 updates, items order changed)
+    let swapped = ActorDirectoryCache.merge(
+        existing: [existing[0], existing[1]],
+        incoming: [existing[1], existing[0]],
+        prependNew: true,
+        reorderIncomingFirst: true
+    )
+    precondition(swapped.items.map(\\.id) == ["B", "A"] && swapped.items != [existing[0], existing[1]])
+
+    // Production ActorDirectoryIndex grouping & multi-form search
+    let decoded = StarsAPIClient.decode(
+        data: Data(#"{"success":true,"data":{"stars":[{"id":"440","name":"三上悠亚","originalName":null,"avatar":"/a.jpg","localAvatar":null},{"id":"2","name":"桥本有菜","originalName":null,"avatar":null,"localAvatar":"/b.avif"}],"pagination":{"page":1,"limit":100,"total":2,"totalPages":1}}}"#.utf8),
+        host: "getav.live"
+    )!
+    precondition(decoded.actors.count == 2 && decoded.actors[0].portrait?.absoluteString == "https://static.worldstatic.com/a.jpg")
+    let sections = ActorDirectoryIndex.groupedSections(from: decoded.actors)
+    precondition(sections.map(\\.letter) == ["Q", "S"], "Expected [Q, S], got \\(sections.map(\\.letter))")
+    precondition(ActorDirectoryIndex.filter(decoded.actors, query: "橋本").count == 1, "Traditional query failed")
+    precondition(ActorDirectoryIndex.filter(decoded.actors, query: "zzz").count == 0 && ActorDirectoryIndex.filter(decoded.actors, query: "ssyy").count == 1 && ActorDirectoryIndex.filter(decoded.actors, query: "sanshang").count == 1, "Pinyin query failed")
+    print("[PASS] Real production Swift models verified")
+    """
+
+    let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("getav_prod_logic_test_\(UUID().uuidString).swift")
+    try! harness.write(to: tmpFile, atomically: true, encoding: .utf8)
+    defer { try? FileManager.default.removeItem(at: tmpFile) }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/swift")
+    proc.arguments = [tmpFile.path]
+    let pipe = Pipe()
+    proc.standardOutput = pipe
+    proc.standardError = pipe
+    try! proc.run()
+    proc.waitUntilExit()
+    let procOut = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    precondition(proc.terminationStatus == 0, "Real production Swift logic test failed:\n\(procOut)")
+
+    // 14. Catalog.js IP_BANNED detection & detail duplicate tag name deduplication
+    let ipBannedHTML = """
+    <html><body><pre>{"success":false,"error":"访问已被临时封禁","code":"IP_BANNED","reason":"自动封禁：directory_scrape_burst 连续触发","retryAfter":83699}</pre></body></html>
+    """
+    let ipBannedRes = await runInert(ipBannedHTML, mode: "listing", href: "https://getav.live/zh/latest")
+    precondition((ipBannedRes["ipBanned"] as? Bool) == true, "Expected ipBanned=true, got: \(ipBannedRes)")
+    precondition((ipBannedRes["gate"] as? Bool) != true, "IP_BANNED must not be misclassified as gate: \(ipBannedRes)")
+
+    let dupTagDetailHTML = """
+    <html><body><main>
+      <h1>TEST-001 标题</h1>
+      <a href="https://getav.live/zh/studios/madonna">Madonna</a>
+      <a href="https://getav.live/zh/makers/madonna">madonna</a>
+      <a href="https://getav.live/zh/genres/1">单体作品</a>
+    </main></body></html>
+    """
+    let dupTagRes = await runInert(dupTagDetailHTML, mode: "detail", href: "https://getav.live/zh/videos/test-001")
+    let dupTags = (dupTagRes["detail"] as? [String: Any])?["tags"] as? [[String: Any]] ?? []
+    precondition(dupTags.count == 2, "Expected deduplicated 2 tags (Madonna + 单体作品), got: \(dupTags)")
+
+    // 15. Empty works message recognition ("暂无作品" / "该演员暂未收录任何作品") & FilmMedia.js IP_BANNED fast detection
+    let emptyWorksHTML = """
+    <html><body><main><p>该演员暂未收录任何作品</p></main></body></html>
+    """
+    let emptyWorksRes = await runInert(emptyWorksHTML, mode: "listing", href: "https://getav.live/zh/stars/999?4k=1")
+    precondition((emptyWorksRes["empty"] as? Bool) == true, "Expected empty=true for 暂未收录作品, got: \(emptyWorksRes)")
+
+    let banWebView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
+    banWebView.loadHTMLString("<html><body><pre>{\"code\":\"IP_BANNED\",\"error\":\"访问已被临时封禁\"}</pre></body></html>", baseURL: URL(string: "https://getav.live/zh/videos/test-001"))
+    try? await Task.sleep(for: .milliseconds(300))
+    _ = try! await banWebView.callAsyncJavaScript("\(filmMediaJS); return true;", arguments: [:], in: nil, contentWorld: .defaultClient)
+    let banInspectKind = try! await banWebView.callAsyncJavaScript(
+        "const r = window.missavFilm.inspect([], 0); return r && r.kind ? String(r.kind) : '';",
+        arguments: [:],
+        in: nil,
+        contentWorld: .defaultClient
+    ) as! String
+    precondition(banInspectKind == "ipBanned", "Expected FilmMedia ipBanned, got: \(banInspectKind)")
+
+    print("[PASS] GetAV Catalog.js, FilmMedia.js, Actors & Listing Filters regression suite (all 15 groups, incl. production Swift models)")
 }
 
 var completed = false

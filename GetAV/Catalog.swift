@@ -210,6 +210,7 @@ private struct Listing: Decodable, Sendable {
     let empty: Bool?
     let emptyResults: Bool?
     let gate: Bool?
+    let ipBanned: Bool?
     let gateRect: GateRect?
     let next: URL?
     let searchAction: URL?
@@ -262,6 +263,7 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
         }
     }
 
+    @Published private(set) var currentListingURL: URL
     private var listStartURL: URL?
     private var fallbackSearchURL: URL?
     private var pageNumbers: [URL: Int] = [:]
@@ -288,6 +290,7 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
     private var action: URL?
     private var field: String?
     private let page: CatalogPage
+    private let preferDirectWebView: Bool
     private var reading: Task<Void, Never>?
     private var fastFetchTask: Task<Void, Never>?
     private var enrichRelatedTask: Task<Void, Never>?
@@ -328,9 +331,11 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
         page == .detail ? .detail : .catalog
     }
 
-    init(url: URL = Site.home, page: CatalogPage = .listing, fallbackSearchURL: URL? = nil) {
+    init(url: URL = Site.home, page: CatalogPage = .listing, fallbackSearchURL: URL? = nil, preferDirectWebView: Bool = false) {
         self.page = page
         self.fallbackSearchURL = fallbackSearchURL
+        self.preferDirectWebView = preferDirectWebView
+        self.currentListingURL = url
         super.init(entry: url, autoplay: page == .detail, lazy: page != .home)
     }
 
@@ -523,10 +528,23 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
         if let url = parts.url { replaceListing(with: url) }
     }
 
+    func applyListingURL(_ url: URL) {
+        guard page == .listing, Site.allows(url) else { return }
+        let normalized = Site.rewritingToActiveHost(url)
+        guard normalized != currentListingURL else { return }
+        fallbackSearchURL = nil
+        listStartURL = normalized
+        currentListingURL = normalized
+        if active {
+            open()
+        }
+    }
+
     private func replaceListing(with url: URL) {
         guard active, state == .ready, Site.allows(url) else { return }
         fallbackSearchURL = nil
         listStartURL = url
+        currentListingURL = url
         open()
     }
 
@@ -790,6 +808,9 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
         loadStartedAt = .now
 
         let targetURL = listStartURL ?? entry
+        if currentListingURL != targetURL {
+            currentListingURL = targetURL
+        }
         switch page {
         case .listing, .actors, .tags:
             loadLinkPage(targetURL, cachePolicy: cachePolicy)
@@ -801,7 +822,7 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
     }
 
     private func loadLinkPage(_ url: URL, cachePolicy: URLRequest.CachePolicy) {
-        guard SiteFetcher.shared.isAvailable else {
+        guard !preferDirectWebView, SiteFetcher.shared.isAvailable else {
             loadWithRules(URLRequest(url: url, cachePolicy: cachePolicy))
             return
         }
@@ -820,6 +841,10 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
             if let fetched, let decoded = await Self.decode(fetched.raw),
                !Task.isCancelled, self.pageGeneration == generation {
                 let listing = decoded.listing
+                if listing.ipBanned == true {
+                    self.failed("当前 IP 已被站点临时限制，请切换网络或代理节点后重试")
+                    return
+                }
                 if listing.gate != true {
                     if self.page == .actors || self.page == .tags {
                         if !decoded.directory.isEmpty || listing.empty == true {
@@ -869,32 +894,37 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
             let fetched = await SiteFetcher.shared.fetchAndExtract(url: url, mode: CatalogPage.detail.rawValue)
             guard let self, !Task.isCancelled, self.pageGeneration == generation else { return }
             if let fetched,
-               fetched.finalURL.lastPathComponent.lowercased() == self.entry.lastPathComponent.lowercased(),
                let decoded = await Self.decode(fetched.raw),
-               !Task.isCancelled, self.pageGeneration == generation,
-               decoded.listing.gate != true, let detail = decoded.listing.detail {
-                self.metadata = FilmMetadata(
-                    title: detail.title,
-                    cover: detail.cover,
-                    actors: detail.actors.filter { Site.allows($0.url) },
-                    tags: detail.tags.filter { Site.allows($0.url) },
-                    hasRelatedSection: detail.hasRelatedSection
-                )
-                let related = Self.mergeDuplicates(decoded.films)
-                if !related.isEmpty {
-                    self.films = related
-                    HomeCovers.shared.prefetch(films: related, limit: 6, scope: self.prefetchScope)
-                    self.enrichRelatedCoversIfNeeded(related)
-                }
-                self.state = .ready
-                self.resetRecovery()
-                PerfLog.logger.info("Catalog detail transport=fetch ms=\(PerfLog.elapsedMs(since: started)) actors=\(detail.actors.count) tags=\(detail.tags.count) related=\(related.count)")
-                if !related.isEmpty {
-                    self.finishedReadingRelated = true
+               !Task.isCancelled, self.pageGeneration == generation {
+                if decoded.listing.ipBanned == true {
+                    self.failed("当前 IP 已被站点临时限制，请切换网络或代理节点后重试")
                     return
                 }
-                self.loadWithRules(URLRequest(url: url, cachePolicy: cachePolicy))
-                return
+                if fetched.finalURL.lastPathComponent.lowercased() == self.entry.lastPathComponent.lowercased(),
+                   decoded.listing.gate != true, let detail = decoded.listing.detail {
+                    self.metadata = FilmMetadata(
+                        title: detail.title,
+                        cover: detail.cover,
+                        actors: detail.actors.filter { Site.allows($0.url) },
+                        tags: detail.tags.filter { Site.allows($0.url) },
+                        hasRelatedSection: detail.hasRelatedSection
+                    )
+                    let related = Self.mergeDuplicates(decoded.films)
+                    if !related.isEmpty {
+                        self.films = related
+                        HomeCovers.shared.prefetch(films: related, limit: 6, scope: self.prefetchScope)
+                        self.enrichRelatedCoversIfNeeded(related)
+                    }
+                    self.state = .ready
+                    self.resetRecovery()
+                    PerfLog.logger.info("Catalog detail transport=fetch ms=\(PerfLog.elapsedMs(since: started)) actors=\(detail.actors.count) tags=\(detail.tags.count) related=\(related.count)")
+                    if !related.isEmpty {
+                        self.finishedReadingRelated = true
+                        return
+                    }
+                    self.loadWithRules(URLRequest(url: url, cachePolicy: cachePolicy))
+                    return
+                }
             }
             guard !Task.isCancelled, self.pageGeneration == generation else { return }
             PerfLog.logger.info("Catalog detail transport=fetch-fallback ms=\(PerfLog.elapsedMs(since: started))")
@@ -905,9 +935,8 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
     /// GetAV 详情页的「相似推荐」部分卡片仅含标题和链接，后台通过同源 fetch 补齐封面图。
     private func enrichRelatedCoversIfNeeded(_ related: [Film]) {
         guard page == .detail, SiteFetcher.shared.isAvailable else { return }
-        let targets = related.filter { $0.cover == nil && !attemptedEnrichKeys.contains($0.libraryKey) }.prefix(8)
+        let targets = Array(related.filter { $0.cover == nil && !attemptedEnrichKeys.contains($0.libraryKey) }.prefix(8))
         guard !targets.isEmpty, enrichRelatedTask == nil else { return }
-        for target in targets { attemptedEnrichKeys.insert(target.libraryKey) }
         let generation = pageGeneration
         enrichRelatedTask = Task { [weak self] in
             defer {
@@ -917,10 +946,14 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
             }
             for target in targets {
                 guard let self, !Task.isCancelled, self.pageGeneration == generation else { return }
+                self.attemptedEnrichKeys.insert(target.libraryKey)
                 guard let fetched = await SiteFetcher.shared.fetchAndExtract(url: target.url, mode: CatalogPage.detail.rawValue),
                       !Task.isCancelled, self.pageGeneration == generation,
-                      let decoded = await Self.decode(fetched.raw),
-                      let meta = decoded.listing.detail else { continue }
+                      let decoded = await Self.decode(fetched.raw) else { continue }
+                if decoded.listing.ipBanned == true {
+                    break
+                }
+                guard let meta = decoded.listing.detail else { continue }
                 var enriched = target
                 if let title = meta.title, !title.isEmpty { enriched.title = title }
                 if let cover = meta.cover { enriched.cover = cover }
@@ -1535,6 +1568,10 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
                    let decoded = await Self.decode(raw),
                    !Task.isCancelled, self.pageGeneration == pGen, self.readGeneration == rGen {
                     let listing = decoded.listing
+                    if listing.ipBanned == true {
+                        self.failed("当前 IP 已被站点临时限制，请切换网络或代理节点后重试")
+                        return
+                    }
                     let films = decoded.films
                     emptyResultPolls = listing.emptyResults == true ? emptyResultPolls + 1 : 0
                     if self.page == .home, let recommendations = listing.home {

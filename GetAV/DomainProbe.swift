@@ -5,6 +5,7 @@ enum DomainProbeStatus: Sendable, Equatable {
     case available
     case unreachable
     case verificationRequired
+    case rateLimited
     case invalidPage
 }
 
@@ -62,6 +63,10 @@ enum DomainProbe {
         bodySample: String,
         elapsedMs: Int
     ) -> (DomainProbeStatus, Int?) {
+        let banSample = String(bodySample.prefix(16_384))
+        if statusCode == 429 || SiteFetcher.containsIPBanSignal(banSample) {
+            return (.rateLimited, nil)
+        }
         let lowerBody = bodySample.lowercased()
         let isCfHeader = cfMitigatedHeader?.localizedCaseInsensitiveContains("challenge") == true
         let hasChallengeMarker = challengeMarkers.contains { lowerBody.contains($0) }
@@ -350,7 +355,9 @@ final class DomainAutoSelector: ObservableObject {
         }
         probeToken &+= 1
         let token = probeToken
-        activeTask?.cancel()
+        let previousTask = activeTask
+        previousTask?.cancel()
+        probeResults.removeAll()
         isProbing = true
         notice = nil
         activeTask = Task { [weak self] in
@@ -359,8 +366,10 @@ final class DomainAutoSelector: ObservableObject {
                     self.isProbing = false
                 }
             }
+            _ = await previousTask?.value
+            guard let self, !Task.isCancelled, self.probeToken == token else { return }
             let fetched = await DomainProbe.fetchOfficialDomainsFromDirectory()
-            guard let self, !Task.isCancelled, self.probeToken == token, !fetched.isEmpty else { return }
+            guard !Task.isCancelled, self.probeToken == token, !fetched.isEmpty else { return }
             let updated = SiteSettings.shared.updateOfficialDomains(fetched)
             guard !updated.isEmpty, Site.selectionMode == .auto, Site.selectionGeneration == gen else { return }
             await self.runProbeAndMaybeApply(
@@ -386,7 +395,9 @@ final class DomainAutoSelector: ObservableObject {
     ) {
         probeToken &+= 1
         let token = probeToken
-        activeTask?.cancel()
+        let previousTask = activeTask
+        previousTask?.cancel()
+        probeResults.removeAll()
         isProbing = true
         notice = nil
         activeTask = Task { [weak self] in
@@ -395,7 +406,9 @@ final class DomainAutoSelector: ObservableObject {
                     self.isProbing = false
                 }
             }
-            guard let self else { return }
+            // 等待前一轮测速彻底结束后再开始新一轮，确保并发峰值严格为 1
+            _ = await previousTask?.value
+            guard let self, !Task.isCancelled, self.probeToken == token else { return }
             await self.runProbeAndMaybeApply(
                 hosts: hosts,
                 generation: generation,
@@ -413,21 +426,26 @@ final class DomainAutoSelector: ObservableObject {
         allowAutoSwitch: Bool,
         canApplyNow: @escaping @MainActor () -> Bool
     ) async {
-        let resultsMap: [String: DomainProbeResult] = await withTaskGroup(of: DomainProbeResult.self) { group in
-            for host in hosts {
-                group.addTask {
-                    await DomainProbe.probeHost(host)
-                }
+        var resultsMap: [String: DomainProbeResult] = [:]
+        var hitRateLimit = false
+
+        // 严格串行逐个测速，遇到 429 / IP 封禁立刻停测且禁止自动切换域名刷新首页
+        for host in hosts {
+            guard !Task.isCancelled, probeToken == token else { return }
+            let res = await DomainProbe.probeHost(host)
+            guard !Task.isCancelled, probeToken == token else { return }
+            resultsMap[res.host] = res
+            probeResults[res.host] = res
+            if res.status == .rateLimited {
+                hitRateLimit = true
+                break
             }
-            var collected: [String: DomainProbeResult] = [:]
-            for await res in group {
-                collected[res.host] = res
-            }
-            return collected
         }
         guard !Task.isCancelled, probeToken == token else { return }
-        for (k, v) in resultsMap {
-            probeResults[k] = v
+
+        if hitRateLimit {
+            notice = "当前 IP 访问受限，已停止继续测速，请切换网络或代理节点后重试。"
+            return
         }
 
         if let best = DomainProbe.selectFastestAvailable(officialOrder: hosts, results: resultsMap) {

@@ -146,6 +146,8 @@ private struct LibraryPage<Content: View>: View {
                         RemoteListing(url: link.url, script: library.searchScript, openDetail: { push(.detail($0)) })
                             .navigationTitle(link.name).navigationBarTitleDisplayMode(.inline)
                             .toolbar(.hidden, for: .tabBar)
+                    case .directory(let link, .actors):
+                        ActorsDirectoryView(link: link)
                     case .directory(let link, let page):
                         DirectoryListing(link: link, page: page)
                     }
@@ -347,10 +349,7 @@ struct CatalogSurface<Content: View>: View {
             case .error(let message) where !hasPreviousRecommendations:
                 if catalog.isRetrying { ProgressView("正在重新连接") }
                 else {
-                    LoadError(message: message, retry: catalog.open) {
-                        catalog.openSiteVerification()
-                        showingSite = true
-                    }
+                    LoadError(message: message, retry: catalog.open)
                 }
             default:
                 content().frame(maxWidth: .infinity, maxHeight: .infinity).background(ink)
@@ -400,20 +399,101 @@ private struct RemoteListing: View {
 private struct ListingResults: View {
     @ObservedObject var catalog: Catalog
     let openDetail: (Film) -> Void
+    @State private var filterState: FilmListingFilterState
+    @State private var showingFilters = false
+
+    init(catalog: Catalog, openDetail: @escaping (Film) -> Void) {
+        self.catalog = catalog
+        self.openDetail = openDetail
+        if let context = ListingFilterContext.resolve(from: catalog.currentListingURL) {
+            _filterState = State(initialValue: FilmListingFilterState.parse(from: catalog.currentListingURL, context: context))
+        } else {
+            _filterState = State(initialValue: FilmListingFilterState())
+        }
+    }
+
+    private var filterContext: ListingFilterContext? {
+        ListingFilterContext.resolve(from: catalog.currentListingURL)
+    }
+
+    private var activeFilterCount: Int {
+        guard let filterContext else { return 0 }
+        return filterState.activeFilterCount(for: filterContext)
+    }
+
+    private func syncFilterState(from url: URL) {
+        guard let context = ListingFilterContext.resolve(from: url) else { return }
+        let parsed = FilmListingFilterState.parse(from: url, context: context)
+        if parsed != filterState {
+            filterState = parsed
+        }
+    }
+
+    private func applyFilterState(_ next: FilmListingFilterState) {
+        guard let context = filterContext else { return }
+        filterState = next
+        let targetURL = next.applying(to: catalog.currentListingURL, context: context)
+        catalog.applyListingURL(targetURL)
+    }
 
     var body: some View {
-        CatalogSurface(catalog: catalog) {
-            CatalogResultsScroll(catalog: catalog) {
-                if catalog.films.isEmpty && catalog.cursor == nil {
-                    ContentUnavailableView("没有找到影片", systemImage: "magnifyingglass", description: Text("试试其他片名或番号。"))
-                } else {
-                    FilmGrid(films: catalog.films, tracksPages: true, openDetail: openDetail) { index, total in
-                        catalog.preloadMoreIfNeeded(currentIndex: index, totalCount: total)
+        VStack(spacing: 0) {
+            if let filterContext {
+                FilmListingFilterBar(
+                    context: filterContext,
+                    state: filterState,
+                    onSelectSort: { sortValue in
+                        var updated = filterState
+                        updated.sort = sortValue
+                        applyFilterState(updated)
+                    },
+                    onUpdateState: applyFilterState,
+                    onOpenFilterSheet: { showingFilters = true }
+                )
+                Divider().overlay(.white.opacity(0.08))
+            }
+
+            CatalogSurface(catalog: catalog) {
+                CatalogResultsScroll(catalog: catalog) {
+                    if catalog.films.isEmpty && catalog.cursor == nil {
+                        ContentUnavailableView {
+                            Label(activeFilterCount > 0 ? "没有符合筛选条件的影片" : "没有找到影片", systemImage: "magnifyingglass")
+                        } description: {
+                            Text(activeFilterCount > 0 ? "可以调整或清空当前筛选条件。" : "试试其他片名或番号。")
+                        } actions: {
+                            if activeFilterCount > 0 {
+                                Button("重置筛选") {
+                                    var cleared = filterState
+                                    cleared.resetFilters()
+                                    applyFilterState(cleared)
+                                }
+                                .buttonStyle(.glass)
+                            }
+                        }
+                    } else {
+                        FilmGrid(films: catalog.films, tracksPages: true, openDetail: openDetail) { index, total in
+                            catalog.preloadMoreIfNeeded(currentIndex: index, totalCount: total)
+                        }
                     }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .onAppear { catalog.activate() }
+        .background(ink.ignoresSafeArea())
+        .sheet(isPresented: $showingFilters) {
+            if let filterContext {
+                FilmListingFilterSheet(context: filterContext, initialState: filterState) { updated in
+                    applyFilterState(updated)
+                }
+            }
+        }
+        .onAppear {
+            syncFilterState(from: catalog.currentListingURL)
+            catalog.activate()
+        }
+        .onChange(of: catalog.currentListingURL) { _, nextURL in
+            syncFilterState(from: nextURL)
+        }
         .onDisappear { catalog.deactivate() }
     }
 }
@@ -791,9 +871,10 @@ private struct DirectoryListing: View {
     }
 }
 
-private struct ActorCard: View {
+struct ActorCard: View {
     @Environment(\.homeCovers) private var covers
     let actor: CatalogLink
+    var avatarMaxWidth: CGFloat = 78
 
     private var initial: String? {
         let trimmed = actor.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -803,15 +884,11 @@ private struct ActorCard: View {
     var body: some View {
         VStack(spacing: 6) {
             Circle()
-                .fill(actor.portrait == nil ? rose.opacity(0.16) : .secondary.opacity(0.12))
+                .fill(rose.opacity(0.16))
                 .aspectRatio(1, contentMode: .fit)
                 .overlay {
                     ZStack {
-                        if let portrait = actor.portrait {
-                            Image(systemName: "person.fill")
-                                .font(.title2).foregroundStyle(.secondary)
-                            HomeCoverImage(url: portrait, covers: covers ?? .shared, bucket: .card).id(portrait)
-                        } else if let initial {
+                        if let initial {
                             Text(initial)
                                 .font(.title2.weight(.semibold))
                                 .foregroundStyle(rose)
@@ -819,10 +896,13 @@ private struct ActorCard: View {
                             Image(systemName: "person.fill")
                                 .font(.title2).foregroundStyle(.secondary)
                         }
+                        if let portrait = actor.portrait {
+                            HomeCoverImage(url: portrait, covers: covers ?? .shared, bucket: .avatar).id(portrait)
+                        }
                     }
                 }
                 .clipShape(Circle())
-                .frame(maxWidth: 78)
+                .frame(maxWidth: avatarMaxWidth)
                 .accessibilityHidden(true)
             Text(actor.name).font(.caption.weight(.medium)).lineLimit(2)
                 .multilineTextAlignment(.center)

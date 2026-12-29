@@ -170,7 +170,21 @@ struct InlinePlayerStage: View {
                         .controlSize(.small)
                     }
                     .padding(.horizontal, 20)
-                case .native, .webPlayer:
+                case .native:
+                    if session.buffering && !showOverlay {
+                        VStack(spacing: 8) {
+                            ProgressView()
+                                .tint(.white)
+                            Text("正在缓冲")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.9))
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(.black.opacity(0.55), in: .rect(cornerRadius: 12))
+                        .allowsHitTesting(false)
+                    }
+                case .webPlayer:
                     EmptyView()
                 }
 
@@ -301,6 +315,24 @@ struct InlinePlayerStage: View {
                     Label("播放速度（\(PlayerPreferences.rateLabel(rate))）", systemImage: "speedometer")
                 }
 
+                if !session.qualityOptions.isEmpty {
+                    Menu {
+                        ForEach(session.qualityOptions) { option in
+                            Button {
+                                session.selectQuality(option)
+                            } label: {
+                                if session.selectedQuality?.id == option.id {
+                                    Label(option.label, systemImage: "checkmark")
+                                } else {
+                                    Text(option.label)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("清晰度（\(session.selectedQuality?.shortLabel ?? "最高清")）", systemImage: "sparkles.tv")
+                    }
+                }
+
                 if !session.subtitleTracks.isEmpty {
                     Menu {
                         Button {
@@ -358,17 +390,30 @@ struct InlinePlayerStage: View {
             .disabled(!canSeek)
             .accessibilityLabel("后退 10 秒")
 
-            Button {
-                session.togglePlayback()
-                if session.playing { scheduleAutoHide() }
-            } label: {
-                Image(systemName: session.playing ? "pause.fill" : "play.fill")
-                    .font(.title.weight(.semibold))
-                    .frame(width: 58, height: 58)
-                    .background(.black.opacity(0.45), in: .circle)
-                    .contentShape(.circle)
+            if session.buffering {
+                VStack(spacing: 6) {
+                    ProgressView()
+                        .tint(.white)
+                    Text("正在缓冲")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+                .frame(width: 72, height: 72)
+                .background(.black.opacity(0.5), in: .circle)
+                .accessibilityLabel("正在缓冲")
+            } else {
+                Button {
+                    session.togglePlayback()
+                    if session.playing { scheduleAutoHide() }
+                } label: {
+                    Image(systemName: session.ended ? "arrow.counterclockwise" : (session.playing ? "pause.fill" : "play.fill"))
+                        .font(.title.weight(.semibold))
+                        .frame(width: 58, height: 58)
+                        .background(.black.opacity(0.45), in: .circle)
+                        .contentShape(.circle)
+                }
+                .accessibilityLabel(session.ended ? "重播" : (session.playing ? "暂停" : "播放"))
             }
-            .accessibilityLabel(session.playing ? "暂停" : "播放")
 
             Button { triggerSkip(10, showFeedback: false) } label: {
                 Image(systemName: "goforward.10")
@@ -429,6 +474,33 @@ struct InlinePlayerStage: View {
                 .accessibilityLabel("跳至指定时间，当前 " + PlayerPreferences.clock(shown))
 
                 Spacer(minLength: 8)
+
+                if let currentQuality = session.selectedQuality {
+                    Menu {
+                        ForEach(session.qualityOptions) { option in
+                            Button {
+                                session.selectQuality(option)
+                            } label: {
+                                if session.selectedQuality?.id == option.id {
+                                    Label(option.label, systemImage: "checkmark")
+                                } else {
+                                    Text(option.label)
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(currentQuality.shortLabel)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.black.opacity(0.42), in: .rect(cornerRadius: 6))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("切换清晰度，当前 " + currentQuality.label)
+                }
 
                 Button(action: onFullscreen) {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -524,8 +596,8 @@ struct FilmAccessConfirmationOverlay: View {
 
     var body: some View {
         GeometryReader { geo in
-            let cardWidth = min(geo.size.width * 0.88, 350)
-            let cardHeight = min(geo.size.height * 0.50, 320)
+            let cardWidth = min(geo.size.width * 0.90, 420)
+            let cardHeight = min(geo.size.height * 0.72, 540)
             ZStack {
                 Color.black.opacity(0.54)
                     .ignoresSafeArea()

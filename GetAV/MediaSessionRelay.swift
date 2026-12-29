@@ -12,6 +12,29 @@ struct FilmSource {
     let origins: Set<String>
     let cookies: [HTTPCookie]
     let playlists: Set<URL>
+    let syntheticMasterPlaylist: String?
+
+    init(
+        url: URL,
+        page: URL,
+        userAgent: String,
+        referrerPolicy: String,
+        cors: Bool,
+        origins: Set<String>,
+        cookies: [HTTPCookie],
+        playlists: Set<URL>,
+        syntheticMasterPlaylist: String? = nil
+    ) {
+        self.url = url
+        self.page = page
+        self.userAgent = userAgent
+        self.referrerPolicy = referrerPolicy
+        self.cors = cors
+        self.origins = origins
+        self.cookies = cookies
+        self.playlists = playlists
+        self.syntheticMasterPlaylist = syntheticMasterPlaylist
+    }
 
     static func sessionCookies(_ cookies: [HTTPCookie], for origins: Set<String>) -> [HTTPCookie] {
         let hosts = origins.compactMap { URL(string: $0)?.host?.lowercased() }
@@ -38,11 +61,13 @@ struct FilmSource {
         return resource.scheme == "https" && origins.contains(Self.origin(resource))
     }
 
-    func request(_ resource: URL, method: String, range: String?) -> URLRequest {
+    func request(_ resource: URL, method: String, range: String?, allowGzip: Bool = false) -> URLRequest {
         var request = URLRequest(url: resource)
         request.httpMethod = method
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if !allowGzip {
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        }
         if let range { request.setValue(range, forHTTPHeaderField: "Range") }
 
         let origin = Self.origin(page)
@@ -74,24 +99,54 @@ struct FilmSource {
 final class MediaSessionRelay: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private final class Transfer {
         let peer: NWConnection
+        let remote: URL
         let isHead: Bool
         let host: String
+        let cacheable: Bool
         var response: HTTPURLResponse?
         var manifest = false
         var body = Data()
+        var cacheBuffer: Data?
         var pendingBytes = 0
         var paused = false
 
-        init(_ peer: NWConnection, isHead: Bool, host: String) {
+        init(_ peer: NWConnection, remote: URL, isHead: Bool, host: String, cacheable: Bool) {
             self.peer = peer
+            self.remote = remote
             self.isHead = isHead
             self.host = host
+            self.cacheable = cacheable
+            self.cacheBuffer = cacheable ? Data() : nil
         }
     }
+
+    private struct CachedSegment {
+        let statusCode: Int
+        let contentType: String?
+        let data: Data
+    }
+
+    private final class PrefetchTransfer {
+        let remote: URL
+        var response: HTTPURLResponse?
+        var data = Data()
+        var waiters: [NWConnection] = []
+        var aborted = false
+
+        init(remote: URL) {
+            self.remote = remote
+        }
+    }
+
+    private static let maxCacheBytes = 32 * 1024 * 1024
+    private static let maxCachedSegmentBytes = 12 * 1024 * 1024
+    private static let maxWaiterSegmentBytes = 24 * 1024 * 1024
+    private static let prefetchAheadCount = 3
 
     private let source: FilmSource
     private let queue = DispatchQueue(label: "getav.media-session")
     private let token = UUID().uuidString
+    private var syntheticMasterRoute: String { "/\(token)/master.m3u8" }
     private var listener: NWListener?
     private var session: URLSession?
     private var starting: CheckedContinuation<URL, Error>?
@@ -102,6 +157,13 @@ final class MediaSessionRelay: NSObject, URLSessionDataDelegate, @unchecked Send
     private var peers: [ObjectIdentifier: NWConnection] = [:]
     private var transfers: [Int: Transfer] = [:]
     private var peerTasks: [ObjectIdentifier: URLSessionTask] = [:]
+    private var segmentLists: [URL: [URL]] = [:]
+    private var segmentIndex: [URL: (playlist: URL, index: Int)] = [:]
+    private var cachedSegments: [URL: CachedSegment] = [:]
+    private var cacheOrder: [URL] = []
+    private var cacheBytes = 0
+    private var prefetchByURL: [URL: (task: URLSessionDataTask, transfer: PrefetchTransfer)] = [:]
+    private var prefetchByTaskID: [Int: PrefetchTransfer] = [:]
     private var port: UInt16 = 0
     struct Failure {
         let reason: String
@@ -138,6 +200,7 @@ final class MediaSessionRelay: NSObject, URLSessionDataDelegate, @unchecked Send
                     self.preferLANStart = preferLAN
                     let config = URLSessionConfiguration.ephemeral
                     config.urlCache = nil
+                    config.httpMaximumConnectionsPerHost = 12
                     config.timeoutIntervalForRequest = 30
                     for cookie in self.webCookies { config.httpCookieStorage?.setCookie(cookie) }
                     let callbacks = OperationQueue()
@@ -156,8 +219,16 @@ final class MediaSessionRelay: NSObject, URLSessionDataDelegate, @unchecked Send
         queue.sync {
             guard port > 0 else { return nil }
             let host = preferLAN ? (Self.localLANIPv4() ?? "127.0.0.1") : "127.0.0.1"
-            return try? localURL(source.url, host: "\(host):\(port)")
+            return try? makeEntryURL(host: "\(host):\(port)")
         }
+    }
+
+    private func makeEntryURL(host: String) throws -> URL {
+        if source.syntheticMasterPlaylist != nil {
+            guard let url = URL(string: "http://\(host)\(syntheticMasterRoute)") else { throw URLError(.badURL) }
+            return url
+        }
+        return try localURL(source.url, host: host)
     }
 
     static func localLANIPv4() -> String? {
@@ -261,7 +332,7 @@ final class MediaSessionRelay: NSObject, URLSessionDataDelegate, @unchecked Send
             guard let number = listener?.port?.rawValue else { return reply.resume(throwing: URLError(.cannotConnectToHost)) }
             port = number
             let host = preferLANStart ? (Self.localLANIPv4() ?? "127.0.0.1") : "127.0.0.1"
-            do { reply.resume(returning: try localURL(source.url, host: "\(host):\(port)")) } catch { reply.resume(throwing: error) }
+            do { reply.resume(returning: try makeEntryURL(host: "\(host):\(port)")) } catch { reply.resume(throwing: error) }
         case .failed(let error):
             starting = nil
             reply.resume(throwing: error)
@@ -277,6 +348,16 @@ final class MediaSessionRelay: NSObject, URLSessionDataDelegate, @unchecked Send
             self.starting?.resume(throwing: CancellationError())
             self.starting = nil
             self.listener?.cancel()
+            for entry in self.prefetchByURL.values {
+                entry.task.cancel()
+            }
+            self.prefetchByURL.removeAll()
+            self.prefetchByTaskID.removeAll()
+            self.cachedSegments.removeAll()
+            self.cacheOrder.removeAll()
+            self.cacheBytes = 0
+            self.segmentLists.removeAll()
+            self.segmentIndex.removeAll()
             self.session?.invalidateAndCancel()
             self.session = nil
             self.peers.values.forEach { $0.cancel() }
@@ -311,6 +392,7 @@ final class MediaSessionRelay: NSObject, URLSessionDataDelegate, @unchecked Send
             case .cancelled, .failed:
                 self?.peers.removeValue(forKey: id)
                 self?.peerTasks.removeValue(forKey: id)?.cancel()
+                self?.detachPeerFromPrefetches(peer)
             default: break
             }
         }
@@ -335,9 +417,9 @@ final class MediaSessionRelay: NSObject, URLSessionDataDelegate, @unchecked Send
         let lines = header.components(separatedBy: "\r\n")
         let first = lines[0].split(separator: " ")
         guard first.count == 3, ["GET", "HEAD"].contains(String(first[0])) else { return fail(peer, 404) }
+        let method = String(first[0])
         let rawTarget = String(first[1])
         let pathTarget = URL(string: rawTarget)?.path ?? rawTarget
-        guard let remote = routes[rawTarget] ?? routes[pathTarget], let session else { return fail(peer, 404) }
         var fields = [String: String]()
         for line in lines.dropFirst() {
             if let colon = line.firstIndex(of: ":") {
@@ -345,14 +427,126 @@ final class MediaSessionRelay: NSObject, URLSessionDataDelegate, @unchecked Send
             }
         }
         guard let requestHost = fields["host"], isAllowedHost(requestHost) else { return fail(peer, 403) }
-        let method = String(first[0])
+
+        // 合成 ABR 主播放列表：零网络延迟直出多清晰度清单，交由 AVPlayer 自动按网速自适应切档
+        if (rawTarget == syntheticMasterRoute || pathTarget == syntheticMasterRoute),
+           let masterText = source.syntheticMasterPlaylist {
+            guard let body = try? rewrite(masterText, base: source.url, host: requestHost) else {
+                return fail(peer, 502)
+            }
+            sendHeaders(peer, code: 200, fields: [
+                "Content-Type": "application/vnd.apple.mpegurl",
+                "Content-Length": String(body.count)
+            ])
+            if method != "HEAD" {
+                peer.send(content: body, completion: .idempotent)
+            }
+            finish(peer)
+            return
+        }
+
+        guard let remote = routes[rawTarget] ?? routes[pathTarget], let session else { return fail(peer, 404) }
         let isManifest = playlists.contains(remote) || remote.pathExtension.lowercased() == "m3u8"
         let range = isManifest ? nil : fields["range"]
-        let request = source.request(remote, method: method, range: range)
+
+        if !isManifest && method == "GET" && range == nil {
+            if let cached = readCachedSegment(for: remote) {
+                var responseFields = ["Content-Length": String(cached.data.count)]
+                if let contentType = cached.contentType, !contentType.isEmpty {
+                    responseFields["Content-Type"] = contentType
+                }
+                sendHeaders(peer, code: cached.statusCode, fields: responseFields)
+                peer.send(content: cached.data, completion: .idempotent)
+                finish(peer)
+                schedulePrefetch(after: remote)
+                return
+            }
+            if let inFlight = prefetchByURL[remote], !inFlight.transfer.aborted {
+                inFlight.transfer.waiters.append(peer)
+                schedulePrefetch(after: remote)
+                return
+            }
+        }
+
+        let request = source.request(remote, method: method, range: range, allowGzip: isManifest)
         let task = session.dataTask(with: request)
-        transfers[task.taskIdentifier] = Transfer(peer, isHead: method == "HEAD", host: requestHost)
+        let cacheable = !isManifest && method == "GET" && range == nil
+        transfers[task.taskIdentifier] = Transfer(peer, remote: remote, isHead: method == "HEAD", host: requestHost, cacheable: cacheable)
         peerTasks[ObjectIdentifier(peer)] = task
         task.resume()
+
+        if !isManifest && method == "GET" {
+            schedulePrefetch(after: remote)
+        }
+    }
+
+    private func detachPeerFromPrefetches(_ peer: NWConnection) {
+        let targetID = ObjectIdentifier(peer)
+        for entry in prefetchByURL.values {
+            entry.transfer.waiters.removeAll { ObjectIdentifier($0) == targetID }
+        }
+    }
+
+    private func readCachedSegment(for url: URL) -> CachedSegment? {
+        guard let hit = cachedSegments[url] else { return nil }
+        if let idx = cacheOrder.firstIndex(of: url) {
+            cacheOrder.remove(at: idx)
+            cacheOrder.append(url)
+        }
+        return hit
+    }
+
+    private func storeCachedSegment(_ segment: CachedSegment, for url: URL) {
+        guard segment.data.count <= Self.maxCachedSegmentBytes else { return }
+        if let existing = cachedSegments.removeValue(forKey: url) {
+            cacheBytes -= existing.data.count
+            if let idx = cacheOrder.firstIndex(of: url) {
+                cacheOrder.remove(at: idx)
+            }
+        }
+        cachedSegments[url] = segment
+        cacheOrder.append(url)
+        cacheBytes += segment.data.count
+        while cacheBytes > Self.maxCacheBytes, let oldest = cacheOrder.first {
+            cacheOrder.removeFirst()
+            if let removed = cachedSegments.removeValue(forKey: oldest) {
+                cacheBytes -= removed.data.count
+            }
+        }
+    }
+
+    private func schedulePrefetch(after current: URL) {
+        guard let session,
+              let location = segmentIndex[current],
+              let list = segmentLists[location.playlist] else { return }
+        let start = location.index + 1
+        guard start < list.count else { return }
+        let end = min(list.count, start + Self.prefetchAheadCount)
+        let targetURLs = Array(list[start..<end])
+        let keepSet = Set(targetURLs)
+
+        // 拖拽跳进度后立即取消远离当前窗口且无等待者的旧预取，避免浪费带宽
+        let staleURLs = prefetchByURL.compactMap { url, entry -> URL? in
+            (!keepSet.contains(url) && entry.transfer.waiters.isEmpty) ? url : nil
+        }
+        for url in staleURLs {
+            if let entry = prefetchByURL.removeValue(forKey: url) {
+                entry.transfer.aborted = true
+                entry.task.cancel()
+            }
+        }
+
+        for nextURL in targetURLs {
+            guard cachedSegments[nextURL] == nil,
+                  prefetchByURL[nextURL] == nil,
+                  source.permits(nextURL) else { continue }
+            let req = source.request(nextURL, method: "GET", range: nil, allowGzip: false)
+            let task = session.dataTask(with: req)
+            let transfer = PrefetchTransfer(remote: nextURL)
+            prefetchByURL[nextURL] = (task, transfer)
+            prefetchByTaskID[task.taskIdentifier] = transfer
+            task.resume()
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -364,6 +558,26 @@ final class MediaSessionRelay: NSObject, URLSessionDataDelegate, @unchecked Send
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if let prefetch = prefetchByTaskID[dataTask.taskIdentifier] {
+            guard let http = response as? HTTPURLResponse else {
+                prefetch.aborted = true
+                return completionHandler(.cancel)
+            }
+            prefetch.response = http
+            guard (200..<300).contains(http.statusCode) else {
+                prefetch.aborted = true
+                if !prefetch.waiters.isEmpty || http.statusCode == 401 || http.statusCode == 403 {
+                    lastFailure = (Date(), Failure(reason: "媒体资源请求返回 HTTP \(http.statusCode)", httpStatus: http.statusCode))
+                }
+                let code = (400..<600).contains(http.statusCode) ? http.statusCode : 502
+                let waiters = prefetch.waiters
+                prefetch.waiters.removeAll()
+                for peer in waiters { fail(peer, code) }
+                return completionHandler(.cancel)
+            }
+            return completionHandler(.allow)
+        }
+
         guard let transfer = transfers[dataTask.taskIdentifier], let http = response as? HTTPURLResponse else {
             return completionHandler(.cancel)
         }
@@ -379,6 +593,9 @@ final class MediaSessionRelay: NSObject, URLSessionDataDelegate, @unchecked Send
         transfer.manifest = dataTask.originalRequest?.url.map { playlists.contains($0) } == true ||
             http.url?.pathExtension.lowercased() == "m3u8" ||
             http.mimeType?.lowercased().contains("mpegurl") == true
+        if transfer.manifest {
+            transfer.cacheBuffer = nil
+        }
         if !transfer.manifest || transfer.isHead {
             var fields = [String: String]()
             for name in ["Content-Type", "Accept-Ranges", "Content-Range"] {
@@ -394,11 +611,30 @@ final class MediaSessionRelay: NSObject, URLSessionDataDelegate, @unchecked Send
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if let prefetch = prefetchByTaskID[dataTask.taskIdentifier] {
+            let cap = prefetch.waiters.isEmpty ? Self.maxCachedSegmentBytes : Self.maxWaiterSegmentBytes
+            if prefetch.data.count + data.count > cap {
+                prefetch.aborted = true
+                dataTask.cancel()
+                return
+            }
+            prefetch.data.append(data)
+            return
+        }
+
         guard let transfer = transfers[dataTask.taskIdentifier], !transfer.isHead else { return }
         if transfer.manifest {
             guard transfer.body.count + data.count <= 4 * 1024 * 1024 else { return dataTask.cancel() }
             transfer.body.append(data)
         } else {
+            if var buf = transfer.cacheBuffer {
+                if buf.count + data.count <= Self.maxCachedSegmentBytes {
+                    buf.append(data)
+                    transfer.cacheBuffer = buf
+                } else {
+                    transfer.cacheBuffer = nil
+                }
+            }
             transfer.pendingBytes += data.count
             if transfer.pendingBytes >= 4 * 1024 * 1024 && !transfer.paused { transfer.paused = true; dataTask.suspend() }
             transfer.peer.send(content: data, completion: .contentProcessed { error in
@@ -410,6 +646,32 @@ final class MediaSessionRelay: NSObject, URLSessionDataDelegate, @unchecked Send
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let prefetch = prefetchByTaskID.removeValue(forKey: task.taskIdentifier) {
+            if let existing = prefetchByURL[prefetch.remote], existing.task === task {
+                prefetchByURL.removeValue(forKey: prefetch.remote)
+            }
+            let waiters = prefetch.waiters
+            prefetch.waiters.removeAll()
+            if error == nil, !prefetch.aborted, let response = prefetch.response, (200..<300).contains(response.statusCode) {
+                let contentType = response.value(forHTTPHeaderField: "Content-Type")
+                let segment = CachedSegment(statusCode: response.statusCode, contentType: contentType, data: prefetch.data)
+                storeCachedSegment(segment, for: prefetch.remote)
+                var fields = ["Content-Length": String(segment.data.count)]
+                if let contentType, !contentType.isEmpty { fields["Content-Type"] = contentType }
+                for peer in waiters {
+                    sendHeaders(peer, code: segment.statusCode, fields: fields)
+                    peer.send(content: segment.data, completion: .idempotent)
+                    finish(peer)
+                }
+            } else if !waiters.isEmpty {
+                if let e = error as NSError?, !(e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled) {
+                    lastFailure = (Date(), Failure(reason: "\(e.domain) \(e.code)"))
+                }
+                for peer in waiters { fail(peer, 502) }
+            }
+            return
+        }
+
         guard let t = transfers.removeValue(forKey: task.taskIdentifier) else { return }
         peerTasks.removeValue(forKey: ObjectIdentifier(t.peer))
         if let response = t.response, !(200..<300).contains(response.statusCode) { return }
@@ -429,15 +691,27 @@ final class MediaSessionRelay: NSObject, URLSessionDataDelegate, @unchecked Send
             }
             sendHeaders(t.peer, code: 200, fields: ["Content-Type": "application/vnd.apple.mpegurl", "Content-Length": String(body.count)])
             t.peer.send(content: body, completion: .idempotent)
+        } else if !t.manifest && !t.isHead, t.cacheable, let cachedData = t.cacheBuffer, !cachedData.isEmpty {
+            let segment = CachedSegment(
+                statusCode: response.statusCode,
+                contentType: response.value(forHTTPHeaderField: "Content-Type"),
+                data: cachedData
+            )
+            storeCachedSegment(segment, for: t.remote)
         }
         finish(t.peer)
     }
 
     private func rewrite(_ text: String, base: URL, host: String) throws -> Data {
-        func address(_ value: String, playlist: Bool) throws -> String {
+        var discoveredSegments: [URL] = []
+        func address(_ value: String, playlist: Bool, recordSegment: Bool = false) throws -> String {
             guard !value.contains("{$"), let url = URL(string: value, relativeTo: base)?.absoluteURL else { throw URLError(.badURL) }
             if ["skd", "data"].contains(url.scheme) { return value }
-            if playlist { playlists.insert(url) }
+            if playlist {
+                playlists.insert(url)
+            } else if recordSegment {
+                discoveredSegments.append(url)
+            }
             return try localURL(url, host: host).absoluteString
         }
         var nextIsVariant = false
@@ -445,8 +719,9 @@ final class MediaSessionRelay: NSObject, URLSessionDataDelegate, @unchecked Send
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.isEmpty { return line }
             guard line.hasPrefix("#") else {
-                defer { nextIsVariant = false }
-                return try address(line, playlist: nextIsVariant)
+                let isVariant = nextIsVariant
+                nextIsVariant = false
+                return try address(line, playlist: isVariant, recordSegment: !isVariant)
             }
             if line.hasPrefix("#EXT-X-STREAM-INF:") { nextIsVariant = true }
             guard line.contains("URI=\"") else { return line }
@@ -459,11 +734,18 @@ final class MediaSessionRelay: NSObject, URLSessionDataDelegate, @unchecked Send
             }
             return out as String
         }
-        let ordered = Self.orderMasterVariantsHighestFirst(lines)
+        if !discoveredSegments.isEmpty {
+            segmentLists[base] = discoveredSegments
+            for (idx, segURL) in discoveredSegments.enumerated() {
+                segmentIndex[segURL] = (playlist: base, index: idx)
+            }
+        }
+        let ordered = Self.orderMasterVariantsFastStartFirst(lines)
         return Data((ordered.joined(separator: "\n") + "\n").utf8)
     }
 
-    static func orderMasterVariantsHighestFirst(_ lines: [String]) -> [String] {
+    /// 方案 1（480p 起播绝不进 240p）：优先将 >=480p 中最低清晰度（如 480p）排首位，其后按分辨率升序到 720p/1080p/4K，<480p 放末尾。
+    static func orderMasterVariantsFastStartFirst(_ lines: [String]) -> [String] {
         struct VariantSlot {
             let infIndex: Int
             let uriIndex: Int
@@ -491,9 +773,25 @@ final class MediaSessionRelay: NSObject, URLSessionDataDelegate, @unchecked Send
             i += 1
         }
         guard slots.count > 1 else { return lines }
-        let sorted = slots.sorted { lhs, rhs in
-            if lhs.height != rhs.height { return lhs.height > rhs.height }
-            return lhs.bandwidth > rhs.bandwidth
+        let eligible = slots.filter { $0.height >= 480 }
+        let sorted: [VariantSlot]
+        if !eligible.isEmpty {
+            let primaryAsc = eligible.sorted { lhs, rhs in
+                if lhs.height != rhs.height { return lhs.height < rhs.height }
+                let lb = lhs.bandwidth > 0 ? lhs.bandwidth : Int.max
+                let rb = rhs.bandwidth > 0 ? rhs.bandwidth : Int.max
+                return lb < rb
+            }
+            let lowDesc = slots.filter { $0.height < 480 }.sorted { lhs, rhs in
+                if lhs.height != rhs.height { return lhs.height > rhs.height }
+                return lhs.bandwidth > rhs.bandwidth
+            }
+            sorted = primaryAsc + lowDesc
+        } else {
+            sorted = slots.sorted { lhs, rhs in
+                if lhs.height != rhs.height { return lhs.height > rhs.height }
+                return lhs.bandwidth > rhs.bandwidth
+            }
         }
         var output = lines
         for (target, item) in zip(slots, sorted) {

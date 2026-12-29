@@ -534,12 +534,20 @@ final class CatalogContentRules {
     }
 }
 
-/// 复用首页已通过验证的 WKWebView 同源会话，以轻量 fetch + 惰性 DOMParser 抓取列表和详情页。
+/// 复用首页或当前页已通过验证的 WKWebView 同源会话，以轻量 fetch 抓取 HTML/JSON。
 @MainActor
 final class SiteFetcher {
     struct Result: Sendable {
         let raw: String
         let finalURL: URL
+    }
+
+    enum JSONFetchOutcome: Sendable {
+        case data(Data)
+        case needsWebSession(String)
+        case ipBanned(String)
+        case httpError(Int)
+        case failed(String)
     }
 
     static let shared = SiteFetcher()
@@ -549,8 +557,18 @@ final class SiteFetcher {
         anchorWebView = webView
     }
 
+    func registerIfNeeded(anchor webView: WKWebView) {
+        if anchorWebView == nil {
+            anchorWebView = webView
+        }
+    }
+
     func unregister(anchor webView: WKWebView) {
         if anchorWebView === webView { anchorWebView = nil }
+    }
+
+    func clearAnchor() {
+        anchorWebView = nil
     }
 
     var isAvailable: Bool {
@@ -558,19 +576,166 @@ final class SiteFetcher {
         return true
     }
 
+    /// 仅通过已建立的同源 WKWebView 执行 JSON 请求；兼容跨镜像域名相对路径，并透出真实错误原因。
+    func fetchJSON(url: URL, preferredWebView: WKWebView? = nil, timeoutSeconds: TimeInterval = 12) async -> JSONFetchOutcome {
+        guard Site.allows(url) else { return .failed("不支持的请求地址") }
+
+        var candidates: [WKWebView] = []
+        if let preferredWebView {
+            candidates.append(preferredWebView)
+        }
+        if let anchorWebView, !candidates.contains(where: { $0 === anchorWebView }) {
+            candidates.append(anchorWebView)
+        }
+
+        let timeoutMs = Int(timeoutSeconds * 1000)
+        var bestOutcome: JSONFetchOutcome?
+
+        for webView in candidates {
+            guard let fetchTarget = sameOriginFetchTarget(for: url, on: webView) else { continue }
+            // 若页面仍处于首屏加载阶段（interactive），短暂等待加载完成以免抢跑 Cloudflare JS Cookie
+            if webView.isLoading {
+                for _ in 0..<10 where webView.isLoading {
+                    try? await Task.sleep(for: .milliseconds(150))
+                    if Task.isCancelled { return .failed("请求已取消") }
+                }
+            }
+            let outcome = await fetchJSONViaWebView(webView: webView, target: fetchTarget, timeoutMs: timeoutMs)
+            switch outcome {
+            case .data, .ipBanned, .httpError:
+                return outcome
+            case .failed(let message):
+                // 网络超时不再用次选 WebView 重复等待一轮，避免把超时拉长到两倍
+                if message.contains("超时") {
+                    return outcome
+                }
+                bestOutcome = outcome
+            case .needsWebSession:
+                // 不让次选 WebView 的会话缺失覆盖主 WebView 的真实网络错误
+                if case .failed = bestOutcome {
+                    continue
+                }
+                bestOutcome = outcome
+            }
+        }
+
+        return bestOutcome ?? .needsWebSession("尚未建立站点会话")
+    }
+
+    private func sameOriginFetchTarget(for url: URL, on webView: WKWebView) -> String? {
+        guard let originURL = webView.url,
+              Site.allows(originURL),
+              originURL.scheme?.lowercased() == "https",
+              let originHost = originURL.host?.lowercased(),
+              let targetHost = url.host?.lowercased() else {
+            return nil
+        }
+        if originHost == targetHost && originURL.port == url.port {
+            return url.absoluteString
+        }
+        // 只要当前 WebView 已处于任意合法的 GetAV 镜像站点，直接走同源相对路径请求 /api/stars，避免域名跳转触发跨域失败
+        let path = url.path.isEmpty ? "/" : url.path
+        if let query = url.query, !query.isEmpty {
+            return "\(path)?\(query)"
+        }
+        return path
+    }
+
+    private func fetchJSONViaWebView(webView: WKWebView, target: String, timeoutMs: Int) async -> JSONFetchOutcome {
+        let script = """
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            const response = await fetch(targetURL, {
+                credentials: 'include',
+                redirect: 'follow',
+                cache: 'default',
+                headers: { 'Accept': 'application/json' },
+                signal: controller.signal
+            });
+            const contentType = (response.headers.get('content-type') || '').toLowerCase();
+            const body = await response.text();
+            return { status: response.status, contentType: contentType, body: body };
+        } catch (err) {
+            const name = err && err.name ? String(err.name) : '';
+            const msg = err && err.message ? String(err.message) : String(err || 'fetch_failed');
+            return { error: name === 'AbortError' ? 'timeout' : msg };
+        } finally {
+            clearTimeout(timer);
+        }
+        """
+
+        do {
+            let value = try await webView.callAsyncJavaScript(
+                script,
+                arguments: ["targetURL": target, "timeoutMs": max(4000, timeoutMs)],
+                in: nil,
+                contentWorld: .defaultClient
+            )
+            guard let dict = value as? [String: Any] else {
+                return .failed("站点接口返回空结果")
+            }
+            if let errorMsg = dict["error"] as? String {
+                if errorMsg == "timeout" {
+                    return .failed("请求超时，请检查网络后重试")
+                }
+                return .failed("网络请求失败（\(errorMsg)）")
+            }
+            let status = (dict["status"] as? NSNumber)?.intValue ?? 0
+            let contentType = (dict["contentType"] as? String ?? "").lowercased()
+            let body = dict["body"] as? String ?? ""
+            return Self.classifyJSONResponse(status: status, contentType: contentType, data: Data(body.utf8))
+        } catch {
+            if webView.url == nil {
+                return .needsWebSession("页面会话已重置")
+            }
+            return .failed("请求异常：\(error.localizedDescription)")
+        }
+    }
+
+    nonisolated static func containsIPBanSignal(_ text: String) -> Bool {
+        text.contains("IP_BANNED") ||
+            text.contains("访问已被临时封禁") ||
+            text.contains("訪問已被臨時封禁") ||
+            text.contains("directory_scrape_burst")
+    }
+
+    nonisolated static func classifyJSONResponse(status: Int, contentType: String, data: Data) -> JSONFetchOutcome {
+        let preview = String(decoding: data.prefix(16_384), as: UTF8.self)
+        if status == 429 || containsIPBanSignal(preview) {
+            return .ipBanned("当前 IP 已被站点临时限制，请切换网络或代理节点后重试")
+        }
+        if (200..<300).contains(status) {
+            if contentType.contains("json") {
+                return .data(data)
+            }
+            let prefix = preview.trimmingCharacters(in: .whitespacesAndNewlines)
+            if prefix.hasPrefix("{") || prefix.hasPrefix("[") {
+                return .data(data)
+            }
+            if contentType.contains("html") || prefix.lowercased().hasPrefix("<!doctype") || prefix.lowercased().hasPrefix("<html") {
+                return .needsWebSession("返回 HTML 验证页")
+            }
+            return .failed("接口返回非 JSON 数据")
+        }
+        if status == 403 || status == 503 {
+            return .needsWebSession("HTTP \(status)")
+        }
+        if contentType.contains("html") {
+            return .needsWebSession("HTTP \(status) HTML")
+        }
+        return .httpError(status)
+    }
+
     func fetchAndExtract(url: URL, mode: String) async -> Result? {
         guard let webView = anchorWebView,
-              let originURL = webView.url,
-              Site.allows(originURL),
               Site.allows(url),
-              originURL.scheme == url.scheme,
-              originURL.host?.lowercased() == url.host?.lowercased(),
-              originURL.port == url.port else { return nil }
+              let fetchTarget = sameOriginFetchTarget(for: url, on: webView) else { return nil }
 
         let script = """
         if (typeof window.__missavExtract !== 'function') return null;
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 5000);
+        const timer = setTimeout(() => controller.abort(), 10000);
         try {
             const response = await fetch(targetURL, {
                 credentials: 'include',
@@ -578,13 +743,16 @@ final class SiteFetcher {
                 cache: 'no-cache',
                 signal: controller.signal
             });
+            const finalURL = response.url || new URL(targetURL, location.origin).href;
+            const body = await response.text();
+            if (response.status === 429 || /IP_BANNED|访问已被临时封禁|訪問已被臨時封禁|directory_scrape_burst/i.test(body.slice(0, 16384))) {
+                return { raw: JSON.stringify({ films: [], ipBanned: true }), url: finalURL };
+            }
             if (!response.ok) return null;
             const contentType = (response.headers.get('content-type') || '').toLowerCase();
             if (!contentType.includes('html')) return null;
-            const html = await response.text();
-            if (!html || html.length < 128) return null;
-            const doc = new DOMParser().parseFromString(html, 'text/html');
-            const finalURL = response.url || targetURL;
+            if (!body || body.length < 128) return null;
+            const doc = new DOMParser().parseFromString(body, 'text/html');
             const raw = window.__missavExtract(mode, doc, finalURL, allowedHosts);
             return { raw: raw, url: finalURL };
         } catch {
@@ -597,7 +765,7 @@ final class SiteFetcher {
         do {
             let value = try await webView.callAsyncJavaScript(
                 script,
-                arguments: ["targetURL": url.absoluteString, "mode": mode, "allowedHosts": Site.allowedHosts],
+                arguments: ["targetURL": fetchTarget, "mode": mode, "allowedHosts": Site.allowedHosts],
                 in: nil,
                 contentWorld: .defaultClient
             )
@@ -747,6 +915,18 @@ class WebSession: NSObject, WKNavigationDelegate {
         navigation = webView.load(request)
     }
 
+    /// 彻底卸载隐藏页面到 about:blank，立即终止网页端 hls.js / 广告拉流，避免与原生播放器抢带宽。
+    func unloadToBlank() {
+        guard ownsWebView, let webView = storage else { return }
+        webView.stopLoading()
+        if let navigation { superseded.add(navigation) }
+        hasCommittedDocument = false
+        if let blankNav = webView.loadHTMLString("", baseURL: nil) {
+            superseded.add(blankNav)
+        }
+        navigation = nil
+    }
+
     func open() { load(URLRequest(url: entry)) }
     func began() {}
     func committed() {}
@@ -800,6 +980,9 @@ class WebSession: NSObject, WKNavigationDelegate {
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard action.targetFrame?.isMainFrame != false else { return decisionHandler(.allow) }
         guard let url = action.request.url else { return decisionHandler(.cancel) }
+        if url.absoluteString == "about:blank" {
+            return decisionHandler(.allow)
+        }
         if Site.isCloudflareURL(url) {
             return decisionHandler(.allow)
         }

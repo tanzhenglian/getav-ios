@@ -7,6 +7,7 @@ import UIKit
 @MainActor
 final class HomeCovers {
     enum SizeBucket: Int, Hashable, Sendable {
+        case avatar = 240
         case card = 560
         case hero = 1170
 
@@ -60,15 +61,30 @@ final class HomeCovers {
     private var networkLoads = 0
     private var failureCounts: [String: Int] = [:]
 
-    private static let diskCache = URLCache(
+    nonisolated private static let diskCache = URLCache(
         memoryCapacity: 16 * 1024 * 1024,
         diskCapacity: 180 * 1024 * 1024,
         directory: URL.cachesDirectory.appending(path: "GetAVImageCache")
     )
 
+    nonisolated private static let avatarDiskCache = URLCache(
+        memoryCapacity: 12 * 1024 * 1024,
+        diskCapacity: 80 * 1024 * 1024,
+        directory: URL.cachesDirectory.appending(path: "GetAVAvatarCache")
+    )
+
     private static let session: URLSession = {
         let config = URLSessionConfiguration.default
         config.urlCache = diskCache
+        config.requestCachePolicy = .returnCacheDataElseLoad
+        config.httpMaximumConnectionsPerHost = 8
+        config.timeoutIntervalForRequest = 20
+        return URLSession(configuration: config)
+    }()
+
+    private static let avatarSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.urlCache = avatarDiskCache
         config.requestCachePolicy = .returnCacheDataElseLoad
         config.httpMaximumConnectionsPerHost = 8
         config.timeoutIntervalForRequest = 20
@@ -108,20 +124,27 @@ final class HomeCovers {
             entry = existing
         } else {
             let maxPixels = bucket.maxPixels
+            let isAvatar = bucket == .avatar
+            let targetSession = isAvatar ? Self.avatarSession : Self.session
             let referer = "https://\(Site.activeHost)/"
             let task = Task.detached(priority: priority) { () -> LoadOutcome in
                 do {
                     var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 20)
                     request.setValue("image/webp,image/avif,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
                     request.setValue(referer, forHTTPHeaderField: "Referer")
-                    let (data, response) = try await Self.session.data(for: request)
+                    let (data, response) = try await targetSession.data(for: request)
                     guard !Task.isCancelled else { return .cancelled }
                     if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                         let category = (400..<500).contains(http.statusCode) ? "http_\(http.statusCode)" : "http_5xx"
                         return .failed(category)
                     }
                     guard let image = Self.downsample(data: data, maxPixels: maxPixels) else {
+                        (isAvatar ? Self.avatarDiskCache : Self.diskCache).removeCachedResponse(for: request)
                         return .failed("decode")
+                    }
+                    if isAvatar, Self.avatarDiskCache.cachedResponse(for: request) == nil {
+                        let cachedResponse = CachedURLResponse(response: response, data: data)
+                        Self.avatarDiskCache.storeCachedResponse(cachedResponse, for: request)
                     }
                     return .image(image)
                 } catch is CancellationError {
@@ -191,8 +214,8 @@ final class HomeCovers {
 
     func prefetchPortraits(_ directory: [CatalogLink], limit: Int = 10, scope: String) {
         let targets: [(URL, SizeBucket)] = directory.prefix(limit).compactMap { item in
-            guard let url = item.portrait, cached(url, bucket: .card) == nil else { return nil }
-            return (url, .card)
+            guard let url = item.portrait, cached(url, bucket: .avatar) == nil else { return nil }
+            return (url, .avatar)
         }
         schedulePrefetch(targets, scope: scope)
     }
@@ -210,8 +233,10 @@ final class HomeCovers {
 
     func cacheSizeBytes() async -> Int64 {
         let imageBytes = Int64(Self.diskCache.currentDiskUsage)
+        let avatarBytes = Int64(Self.avatarDiskCache.currentDiskUsage)
         let snapshotBytes = await HomeSnapshot.fileSizeBytes()
-        return imageBytes + snapshotBytes
+        let actorsBytes = await ActorDirectoryCache.fileSizeBytes()
+        return imageBytes + avatarBytes + snapshotBytes + actorsBytes
     }
 
     func clearAllCaches() {
@@ -220,7 +245,10 @@ final class HomeCovers {
         prefetchTasks.removeAll()
         images.removeAllObjects()
         Self.diskCache.removeAllCachedResponses()
+        Self.avatarDiskCache.removeAllCachedResponses()
         HomeSnapshot.clear()
+        ActorDirectoryCache.clear()
+        ActorsDirectoryStore.shared.clearMemoryCache()
     }
 
     private func schedulePrefetch(_ targets: [(URL, SizeBucket)], scope: String) {
