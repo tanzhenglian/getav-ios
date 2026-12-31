@@ -661,7 +661,56 @@ func runSuite() async {
     let ssrSubs = ssrMedia?["subtitles"] as? [[String: Any]] ?? []
     precondition((ssrSubs.first?["label"] as? String) == "AI 精校中字", "Expected AI 精校中字 first in SSR subtitles, got: \(ssrSubs)")
 
-    print("[PASS] GetAV Catalog.js, FilmMedia.js, Actors & Listing Filters regression suite (all 17 groups, incl. production Swift models)")
+    // 18. Relative filePath subtitles in movie.subtitles (SSR + FilmMedia.js)
+    let relSubHTML = """
+    <html><head><title>SRTD-167</title></head><body>
+      <main><h1>SRTD-167 相对路径字幕</h1></main>
+      <script>
+        self.__next_f = self.__next_f || [];
+        self.__next_f.push([1, "1:[\\"$\\",\\"div\\",null,{\\"movie\\":{\\"subtitles\\":[{\\"filePath\\":\\"/subtitles/SRTD-167/refined/zh.vtt\\",\\"language\\":\\"zh\\",\\"source\\":\\"refined\\"}],\\"videoSources\\":[{\\"id\\":\\"1\\",\\"source\\":\\"tiktok\\",\\"type\\":\\"raw_1080p\\",\\"url\\":\\"https://static.worldstatic.com/cdn/srtd167/1080/index.txt\\",\\"priority\\":25}]}}]"]);
+      </script>
+    </body></html>
+    """
+    let relSubRes = await runInert(relSubHTML, mode: "detail", href: "https://getav.ws/zh/v/srtd-167")
+    let relMedia = (relSubRes["detail"] as? [String: Any])?["media"] as? [String: Any]
+    let relSubs = relMedia?["subtitles"] as? [[String: Any]] ?? []
+    precondition((relSubs.first?["url"] as? String) == "https://getav.ws/subtitles/SRTD-167/refined/zh.vtt",
+                 "Expected relative filePath subtitle resolved to https://getav.ws/subtitles/SRTD-167/refined/zh.vtt, got: \(relSubs)")
+    precondition((relSubs.first?["label"] as? String) == "AI 精校中字", "Expected AI 精校中字 label, got: \(relSubs)")
+
+    // 19. Same-site /api/subtitle-proxy extraction, spaced JSON key, and offline error page non-recognition
+    let proxySubHTML = """
+    <html><head><title>SRTD-167</title></head><body>
+      <main><h1>SRTD-167 代理字幕</h1></main>
+      <script>
+        const payload = {
+          "subtitles": [
+            {"filePath": "/api/subtitle-proxy?id=1&lang=en", "language": "en", "source": "auto"},
+            {"filePath": "/api/subtitle-proxy?id=2&lang=zh", "language": "zh", "source": "refined"}
+          ],
+          "videoSources": [
+            {"id": "1", "source": "tiktok", "type": "raw_1080p", "url": "https://static.worldstatic.com/cdn/srtd167/1080/index.txt", "priority": 25}
+          ]
+        };
+      </script>
+    </body></html>
+    """
+    let proxySubRes = await runInert(proxySubHTML, mode: "detail", href: "https://getav.ws/zh/v/srtd-167")
+    let proxySubs = ((proxySubRes["detail"] as? [String: Any])?["media"] as? [String: Any])?["subtitles"] as? [[String: Any]] ?? []
+    precondition((proxySubs.first?["url"] as? String) == "https://getav.ws/api/subtitle-proxy?id=2&lang=zh",
+                 "Expected same-site refined subtitle-proxy sorted first, got: \(proxySubs)")
+    precondition((proxySubs.first?["label"] as? String) == "AI 精校中字", "Expected AI 精校中字 for refined proxy sub, got: \(proxySubs)")
+
+    let offlineErrHTML = """
+    <html><head><title>您已离线</title></head><body>
+      <main><h1>您已离线</h1><p>未连接到互联网</p></main>
+    </body></html>
+    """
+    let offlineErrRes = await runInert(offlineErrHTML, mode: "detail", href: "https://getav.ws/zh/v/srtd-167")
+    precondition((offlineErrRes["detail"] as? [String: Any]) == nil,
+                 "Offline browser error page must not be recognized as valid film detail: \(offlineErrRes)")
+
+    print("[PASS] GetAV Catalog.js, FilmMedia.js, Actors & Listing Filters regression suite (all 19 groups, incl. production Swift models)")
 }
 
 var completed = false

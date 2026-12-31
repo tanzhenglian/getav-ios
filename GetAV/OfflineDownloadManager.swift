@@ -35,6 +35,11 @@ struct OfflineMovieRecord: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+private struct OfflineLocalAsset: Codable, Sendable, Equatable {
+    let remoteURL: URL
+    let fileName: String
+}
+
 private struct OfflineDownloadPlan: Codable, Sendable {
     let pageURL: URL
     let userAgent: String
@@ -42,9 +47,21 @@ private struct OfflineDownloadPlan: Codable, Sendable {
     let cors: Bool
     let playlistURL: URL
     let keyURL: URL?
+    let keyAssets: [OfflineLocalAsset]?
+    let mapAssets: [OfflineLocalAsset]?
     let subtitleURL: URL?
     let subtitleLabel: String?
     let segmentURLs: [URL]
+
+    var resolvedKeyAssets: [OfflineLocalAsset] {
+        if let keyAssets { return keyAssets }
+        if let keyURL { return [OfflineLocalAsset(remoteURL: keyURL, fileName: "key.bin")] }
+        return []
+    }
+
+    var resolvedMapAssets: [OfflineLocalAsset] {
+        mapAssets ?? []
+    }
 }
 
 /// 100% 离线本地回环/局域网 HTTP 服务：从离线影片目录直接向 AVPlayer 提供 index.m3u8、key.bin 与 seg-N.ts。
@@ -187,6 +204,8 @@ final class OfflineMediaServer: @unchecked Sendable {
             contentType = "application/vnd.apple.mpegurl"
         } else if filename.hasSuffix(".ts") {
             contentType = "video/mp2t"
+        } else if filename.hasSuffix(".mp4") {
+            contentType = "video/mp4"
         } else {
             contentType = "application/octet-stream"
         }
@@ -254,12 +273,17 @@ final class OfflineMediaServer: @unchecked Sendable {
 @MainActor
 final class OfflineDownloadManager: ObservableObject {
     static let shared = OfflineDownloadManager()
+    nonisolated static let minFreeStorageBytes: Int64 = 1 * 1024 * 1024 * 1024
+    nonisolated static let maxOfflineSubtitleBytes = 2 * 1024 * 1024
+    nonisolated static let lowStorageMessage = "设备剩余空间不足 1 GB，已暂停离线缓存"
+    nonisolated static let lowStorageNotice = "设备剩余空间不足 1 GB，请清理部分存储空间后再离线缓存。"
 
     @Published private(set) var records: [OfflineMovieRecord] = []
 
     private let rootDirectory: URL
     private let indexURL: URL
     private var activeTasks: [String: Task<Void, Never>] = [:]
+    private var preloadedSubtitles: [String: Data] = [:]
     private let uriPattern = try! NSRegularExpression(pattern: #"(?<![A-Z0-9-])URI="([^"]+)""#)
 
     private init() {
@@ -345,6 +369,41 @@ final class OfflineDownloadManager: ObservableObject {
         records.reduce(0) { $0 + $1.downloadedBytes }
     }
 
+    func hasEnoughFreeStorage(extraBytes: Int64 = 0) -> Bool {
+        ensureRootDirectory()
+        return Self.hasEnoughFreeStorage(at: rootDirectory, extraBytes: extraBytes)
+    }
+
+    nonisolated static func hasEnoughFreeStorage(at directory: URL, extraBytes: Int64 = 0) -> Bool {
+        let keys: Set<URLResourceKey> = [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
+        guard let values = try? directory.resourceValues(forKeys: keys) else { return true }
+        let available: Int64
+        if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
+            available = important
+        } else if let regular = values.volumeAvailableCapacity, regular > 0 {
+            available = Int64(regular)
+        } else {
+            return true
+        }
+        return available - extraBytes >= minFreeStorageBytes
+    }
+
+    nonisolated static func isValidWebVTT(_ data: Data) -> Bool {
+        guard !data.isEmpty, data.count <= maxOfflineSubtitleBytes else { return false }
+        let text = String(decoding: data, as: UTF8.self)
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.hasPrefix("WEBVTT") else { return false }
+        if text.count == 6 { return true }
+        let nextChar = text[text.index(text.startIndex, offsetBy: 6)]
+        return nextChar.isWhitespace || nextChar == "." || nextChar == "-" || nextChar == "\t"
+    }
+
+    nonisolated static func isAllowedMainSiteSubtitleProxy(_ url: URL) -> Bool {
+        let path = url.path.lowercased()
+        return path == "/api/subtitle-proxy" || path.hasPrefix("/api/subtitle-proxy/")
+    }
+
     /// 提取供清晰度选择弹窗展示的固定清晰度列表（过滤 240p，除非影片只有低清档）。
     static func selectableVariants(from variants: [VideoQualityOption]) -> [VideoQualityOption] {
         let fixed = variants.filter { !$0.isAuto }
@@ -391,10 +450,21 @@ final class OfflineDownloadManager: ObservableObject {
         }
     }
 
-    func startDownload(film: Film, variant: VideoQualityOption, source: FilmSource, subtitle: SubtitleTrack?) {
+    func startDownload(
+        film: Film,
+        variant: VideoQualityOption,
+        source: FilmSource,
+        subtitle: SubtitleTrack?,
+        preloadedSubtitleText: String? = nil
+    ) {
         let key = film.libraryKey
         activeTasks[key]?.cancel()
         activeTasks[key] = nil
+        if let rawVTT = preloadedSubtitleText, let data = rawVTT.data(using: .utf8), Self.isValidWebVTT(data) {
+            preloadedSubtitles[key] = data
+        } else {
+            preloadedSubtitles.removeValue(forKey: key)
+        }
 
         let folder = Self.folderName(for: key)
         let dir = rootDirectory.appending(path: folder, directoryHint: .isDirectory)
@@ -442,6 +512,7 @@ final class OfflineDownloadManager: ObservableObject {
         mutateRecord(filmKey) { rec in
             if rec.status == .downloading {
                 rec.status = .paused
+                rec.errorMessage = nil
                 rec.updatedAt = Date()
             }
         }
@@ -450,6 +521,15 @@ final class OfflineDownloadManager: ObservableObject {
 
     func resume(filmKey: String) {
         guard let existing = record(forKey: filmKey), existing.status == .paused || existing.status == .failed else { return }
+        guard hasEnoughFreeStorage() else {
+            mutateRecord(filmKey) { rec in
+                rec.status = .paused
+                rec.errorMessage = Self.lowStorageMessage
+                rec.updatedAt = Date()
+            }
+            saveIndex()
+            return
+        }
         let dir = movieDirectory(for: existing)
         let planURL = dir.appending(path: "manifest_source.json", directoryHint: .notDirectory)
         guard let data = try? Data(contentsOf: planURL),
@@ -480,6 +560,7 @@ final class OfflineDownloadManager: ObservableObject {
     func delete(filmKey: String) {
         activeTasks[filmKey]?.cancel()
         activeTasks[filmKey] = nil
+        preloadedSubtitles.removeValue(forKey: filmKey)
         if let rec = record(forKey: filmKey) {
             try? FileManager.default.removeItem(at: movieDirectory(for: rec))
         }
@@ -490,6 +571,7 @@ final class OfflineDownloadManager: ObservableObject {
     func deleteAll() {
         for task in activeTasks.values { task.cancel() }
         activeTasks.removeAll()
+        preloadedSubtitles.removeAll()
         for rec in records {
             try? FileManager.default.removeItem(at: movieDirectory(for: rec))
         }
@@ -523,6 +605,9 @@ final class OfflineDownloadManager: ObservableObject {
             }
         }
         do {
+            guard hasEnoughFreeStorage() else {
+                throw OfflineError.insufficientStorage
+            }
             let manifestText: String
             let baseURL: URL
             if let cachedManifest = VideoDiskCache.shared.readManifest(for: playlistURL) {
@@ -539,7 +624,7 @@ final class OfflineDownloadManager: ObservableObject {
             }
             try Task.checkCancellation()
 
-            let parsed = parseAndRewritePlaylist(manifestText, base: baseURL)
+            let parsed = try parseAndRewritePlaylist(manifestText, base: baseURL)
             guard !parsed.segmentURLs.isEmpty else {
                 throw OfflineError.invalidManifest
             }
@@ -554,7 +639,9 @@ final class OfflineDownloadManager: ObservableObject {
                 referrerPolicy: source.referrerPolicy,
                 cors: source.cors,
                 playlistURL: baseURL,
-                keyURL: parsed.keyURL,
+                keyURL: parsed.keyAssets.first?.remoteURL,
+                keyAssets: parsed.keyAssets,
+                mapAssets: parsed.mapAssets,
                 subtitleURL: subtitle?.url,
                 subtitleLabel: subtitle?.label,
                 segmentURLs: parsed.segmentURLs
@@ -573,6 +660,8 @@ final class OfflineDownloadManager: ObservableObject {
             await executePlan(filmKey: filmKey, folderURL: folderURL, plan: plan)
         } catch is CancellationError {
             return
+        } catch OfflineError.insufficientStorage {
+            markPausedForLowStorage(filmKey)
         } catch {
             mutateRecord(filmKey) { rec in
                 rec.status = .failed
@@ -583,12 +672,26 @@ final class OfflineDownloadManager: ObservableObject {
         }
     }
 
+    private func markPausedForLowStorage(_ filmKey: String) {
+        mutateRecord(filmKey) { rec in
+            if rec.status == .downloading {
+                rec.status = .paused
+                rec.errorMessage = Self.lowStorageMessage
+                rec.updatedAt = Date()
+            }
+        }
+        saveIndex()
+    }
+
     private func executePlan(filmKey: String, folderURL: URL, plan: OfflineDownloadPlan) async {
         defer {
             activeTasks[filmKey] = nil
         }
+        let keyAssets = plan.resolvedKeyAssets
+        let mapAssets = plan.resolvedMapAssets
         let origins = Set([FilmSource.origin(plan.playlistURL), FilmSource.origin(plan.pageURL)])
-            .union(plan.keyURL.map { [FilmSource.origin($0)] } ?? [])
+            .union(keyAssets.map { FilmSource.origin($0.remoteURL) })
+            .union(mapAssets.map { FilmSource.origin($0.remoteURL) })
             .union(plan.subtitleURL.map { [FilmSource.origin($0)] } ?? [])
         let allCookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
         let cookies = FilmSource.sessionCookies(allCookies, for: origins)
@@ -604,29 +707,50 @@ final class OfflineDownloadManager: ObservableObject {
         )
 
         do {
-            // 1. 下载 AES-128 密钥（优先复用本地磁盘缓存）
-            if let keyURL = plan.keyURL {
-                let keyFile = folderURL.appending(path: "key.bin", directoryHint: .notDirectory)
-                if !FileManager.default.fileExists(atPath: keyFile.path) {
-                    let keyData: Data
-                    if let cached = await Self.readDiskCache(for: keyURL) {
-                        keyData = cached
+            guard hasEnoughFreeStorage() else {
+                throw OfflineError.insufficientStorage
+            }
+            // 1. 下载全部 AES-128 密钥与 fMP4 初始化段（优先复用本地磁盘缓存）
+            for asset in keyAssets + mapAssets {
+                let targetFile = folderURL.appending(path: asset.fileName, directoryHint: .notDirectory)
+                if !FileManager.default.fileExists(atPath: targetFile.path) {
+                    let assetData: Data
+                    if let cached = await Self.readDiskCache(for: asset.remoteURL) {
+                        assetData = cached
                     } else {
-                        keyData = try await Self.fetchData(url: keyURL, source: source, allowGzip: false).data
+                        assetData = try await Self.fetchData(url: asset.remoteURL, source: source, allowGzip: false).data
                     }
-                    try keyData.write(to: keyFile, options: .atomic)
+                    try Task.checkCancellation()
+                    guard hasEnoughFreeStorage(extraBytes: Int64(assetData.count)) else {
+                        throw OfflineError.insufficientStorage
+                    }
+                    try assetData.write(to: targetFile, options: .atomic)
                 }
             }
             try Task.checkCancellation()
 
-            // 2. 字幕按需落盘（失败不阻断视频缓存）
-            if let subURL = plan.subtitleURL {
-                let vttFile = folderURL.appending(path: "subtitle.vtt", directoryHint: .notDirectory)
-                if FileManager.default.fileExists(atPath: vttFile.path) {
+            // 2. 字幕按需落盘（优先复用播放会话已载入的有效 WebVTT；失败不阻断视频缓存）
+            let vttFile = folderURL.appending(path: "subtitle.vtt", directoryHint: .notDirectory)
+            if FileManager.default.fileExists(atPath: vttFile.path) {
+                if let existingData = try? Data(contentsOf: vttFile), Self.isValidWebVTT(existingData) {
                     mutateRecord(filmKey) { $0.hasSubtitle = true }
-                } else if let fetched = try? await Self.fetchData(url: subURL, source: source, allowGzip: true) {
-                    try? fetched.data.write(to: vttFile, options: .atomic)
-                    mutateRecord(filmKey) { $0.hasSubtitle = true }
+                } else {
+                    try? FileManager.default.removeItem(at: vttFile)
+                }
+            }
+            if !FileManager.default.fileExists(atPath: vttFile.path) {
+                if let preloaded = preloadedSubtitles[filmKey], Self.isValidWebVTT(preloaded) {
+                    if hasEnoughFreeStorage(extraBytes: Int64(preloaded.count)) {
+                        try? preloaded.write(to: vttFile, options: .atomic)
+                        mutateRecord(filmKey) { $0.hasSubtitle = true }
+                    }
+                } else if let subURL = plan.subtitleURL,
+                          let subData = try? await Self.fetchSubtitleData(url: subURL, source: source),
+                          Self.isValidWebVTT(subData) {
+                    if hasEnoughFreeStorage(extraBytes: Int64(subData.count)) {
+                        try? subData.write(to: vttFile, options: .atomic)
+                        mutateRecord(filmKey) { $0.hasSubtitle = true }
+                    }
                 }
             }
 
@@ -657,6 +781,7 @@ final class OfflineDownloadManager: ObservableObject {
             // 4. 2 路并发拉取剩余分片（已看过的自动 0 流量从 8 GB VideoDiskCache 拷贝）
             var nextCursor = 0
             var lastSavedAt = ContinuousClock.now
+            let checkDir = rootDirectory
             try await withThrowingTaskGroup(of: Int64.self) { group in
                 let maxConcurrent = 2
                 func enqueueNext() {
@@ -667,6 +792,9 @@ final class OfflineDownloadManager: ObservableObject {
                     let targetFile = folderURL.appending(path: "seg-\(segIdx).ts", directoryHint: .notDirectory)
                     group.addTask {
                         try Task.checkCancellation()
+                        guard Self.hasEnoughFreeStorage(at: checkDir) else {
+                            throw OfflineError.insufficientStorage
+                        }
                         let data: Data
                         if let cached = await Self.readDiskCache(for: remoteURL) {
                             data = cached
@@ -674,6 +802,9 @@ final class OfflineDownloadManager: ObservableObject {
                             data = try await Self.fetchData(url: remoteURL, source: source, allowGzip: false).data
                         }
                         try Task.checkCancellation()
+                        guard Self.hasEnoughFreeStorage(at: checkDir, extraBytes: Int64(data.count)) else {
+                            throw OfflineError.insufficientStorage
+                        }
                         try data.write(to: targetFile, options: .atomic)
                         return Int64(data.count)
                     }
@@ -700,6 +831,7 @@ final class OfflineDownloadManager: ObservableObject {
             }
 
             try? FileManager.default.removeItem(at: folderURL.appending(path: "manifest_source.json", directoryHint: .notDirectory))
+            preloadedSubtitles.removeValue(forKey: filmKey)
             mutateRecord(filmKey) { rec in
                 rec.status = .completed
                 rec.completedSegments = total
@@ -711,6 +843,8 @@ final class OfflineDownloadManager: ObservableObject {
         } catch is CancellationError {
             saveIndex()
             return
+        } catch OfflineError.insufficientStorage {
+            markPausedForLowStorage(filmKey)
         } catch {
             mutateRecord(filmKey) { rec in
                 if rec.status == .downloading {
@@ -723,35 +857,100 @@ final class OfflineDownloadManager: ObservableObject {
         }
     }
 
-    private func parseAndRewritePlaylist(_ text: String, base: URL) -> (localM3U8: String, keyURL: URL?, segmentURLs: [URL]) {
-        var keyURL: URL?
+    private func rewriteURIAttribute(
+        in line: String,
+        base: URL,
+        mapping: inout [URL: String],
+        assets: inout [OfflineLocalAsset],
+        requireURI: Bool,
+        fileNameBuilder: (Int) -> String
+    ) throws -> String {
+        let ns = line as NSString
+        guard let match = uriPattern.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
+              let range = Range(match.range(at: 1), in: line) else {
+            if requireURI { throw OfflineError.invalidManifest }
+            return line
+        }
+        let rawURI = String(line[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let resolved = URL(string: rawURI, relativeTo: base)?.absoluteURL,
+              let scheme = resolved.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            throw OfflineError.invalidManifest
+        }
+        let localName: String
+        if let existing = mapping[resolved] {
+            localName = existing
+        } else {
+            localName = fileNameBuilder(assets.count)
+            mapping[resolved] = localName
+            assets.append(OfflineLocalAsset(remoteURL: resolved, fileName: localName))
+        }
+        return ns.replacingCharacters(in: match.range(at: 1), with: localName)
+    }
+
+    private func parseAndRewritePlaylist(
+        _ text: String,
+        base: URL
+    ) throws -> (localM3U8: String, keyAssets: [OfflineLocalAsset], mapAssets: [OfflineLocalAsset], segmentURLs: [URL]) {
+        var keyMap: [URL: String] = [:]
+        var keyAssets: [OfflineLocalAsset] = []
+        var mapMap: [URL: String] = [:]
+        var mapAssets: [OfflineLocalAsset] = []
         var segmentURLs: [URL] = []
         var outputLines: [String] = []
         for raw in text.split(whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.isEmpty { continue }
-            if line.hasPrefix("#EXT-X-KEY:") {
-                let ns = line as NSString
-                if let match = uriPattern.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
-                   let range = Range(match.range(at: 1), in: line) {
-                    let rawURI = String(line[range])
-                    if keyURL == nil, let resolved = URL(string: rawURI, relativeTo: base)?.absoluteURL {
-                        keyURL = resolved
-                    }
-                    let rewritten = ns.replacingCharacters(in: match.range(at: 1), with: "key.bin")
-                    outputLines.append(rewritten)
-                } else {
-                    outputLines.append(line)
-                }
+            let upper = line.uppercased()
+            if upper.hasPrefix("#EXT-X-KEY:") {
+                let rewritten = try rewriteURIAttribute(
+                    in: line,
+                    base: base,
+                    mapping: &keyMap,
+                    assets: &keyAssets,
+                    requireURI: false
+                ) { idx in idx == 0 ? "key.bin" : "key-\(idx).bin" }
+                outputLines.append(rewritten)
+            } else if upper.hasPrefix("#EXT-X-MAP:") {
+                let rewritten = try rewriteURIAttribute(
+                    in: line,
+                    base: base,
+                    mapping: &mapMap,
+                    assets: &mapAssets,
+                    requireURI: true
+                ) { idx in "init-\(idx).mp4" }
+                outputLines.append(rewritten)
             } else if line.hasPrefix("#") {
                 outputLines.append(line)
-            } else if let resolved = URL(string: line, relativeTo: base)?.absoluteURL {
+            } else {
+                guard let resolved = URL(string: line, relativeTo: base)?.absoluteURL,
+                      let scheme = resolved.scheme?.lowercased(),
+                      scheme == "https" || scheme == "http" else {
+                    throw OfflineError.invalidManifest
+                }
                 let idx = segmentURLs.count
                 segmentURLs.append(resolved)
                 outputLines.append("seg-\(idx).ts")
             }
         }
-        return (outputLines.joined(separator: "\n") + "\n", keyURL, segmentURLs)
+        return (outputLines.joined(separator: "\n") + "\n", keyAssets, mapAssets, segmentURLs)
+    }
+
+    nonisolated private static func fetchSubtitleData(url: URL, source: FilmSource) async throws -> Data {
+        let sameMainSite = url.host?.lowercased() == source.page.host?.lowercased()
+        if sameMainSite && !isAllowedMainSiteSubtitleProxy(url) {
+            throw OfflineError.invalidSubtitle
+        }
+        let maxAttempts = sameMainSite ? 1 : 3
+        let (data, finalURL) = try await fetchData(url: url, source: source, allowGzip: true, maxAttempts: maxAttempts)
+        if finalURL.host?.lowercased() == source.page.host?.lowercased(),
+           !isAllowedMainSiteSubtitleProxy(finalURL) {
+            throw OfflineError.invalidSubtitle
+        }
+        guard isValidWebVTT(data) else {
+            throw OfflineError.invalidSubtitle
+        }
+        return data
     }
 
     nonisolated private static func readDiskCache(for url: URL) async -> Data? {
@@ -763,9 +962,15 @@ final class OfflineDownloadManager: ObservableObject {
         }
     }
 
-    nonisolated private static func fetchData(url: URL, source: FilmSource, allowGzip: Bool) async throws -> (data: Data, finalURL: URL) {
+    nonisolated private static func fetchData(
+        url: URL,
+        source: FilmSource,
+        allowGzip: Bool,
+        maxAttempts: Int = 3
+    ) async throws -> (data: Data, finalURL: URL) {
         var lastError: Error = OfflineError.networkFailed
-        for attempt in 0..<3 {
+        let attempts = max(1, maxAttempts)
+        for attempt in 0..<attempts {
             try Task.checkCancellation()
             let config = URLSessionConfiguration.ephemeral
             config.urlCache = nil
@@ -787,7 +992,7 @@ final class OfflineDownloadManager: ObservableObject {
                 throw CancellationError()
             } catch {
                 lastError = error
-                if attempt < 2 {
+                if attempt < attempts - 1 {
                     try? await Task.sleep(for: .milliseconds(600 * (attempt + 1)))
                 }
             }
@@ -797,12 +1002,16 @@ final class OfflineDownloadManager: ObservableObject {
 
     private enum OfflineError: LocalizedError {
         case invalidManifest
+        case invalidSubtitle
+        case insufficientStorage
         case networkFailed
         case httpStatus(Int)
 
         var errorDescription: String? {
             switch self {
             case .invalidManifest: return "无法解析影片播放列表"
+            case .invalidSubtitle: return "字幕响应无效"
+            case .insufficientStorage: return OfflineDownloadManager.lowStorageMessage
             case .networkFailed: return "网络连接失败，请稍后重试"
             case .httpStatus(let code): return "片源请求返回 HTTP \(code)"
             }
@@ -912,9 +1121,10 @@ struct OfflineDownloadsView: View {
                     .foregroundStyle(.secondary)
             }
         case .paused:
-            Text("已暂停 \(Int((rec.progress * 100).rounded()))%（\(rec.completedSegments)/\(rec.totalSegments) 片）")
+            Text(rec.errorMessage ?? "已暂停 \(Int((rec.progress * 100).rounded()))%（\(rec.completedSegments)/\(rec.totalSegments) 片）")
                 .font(.caption)
                 .foregroundStyle(.orange)
+                .lineLimit(2)
         case .failed:
             Text(rec.errorMessage ?? "下载失败，点右侧重试")
                 .font(.caption)

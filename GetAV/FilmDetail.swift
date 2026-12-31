@@ -179,8 +179,18 @@ struct FilmDetail: View {
     }
 
     private func beginOfflineDownload(variant: VideoQualityOption) {
+        guard offlineDownloads.hasEnoughFreeStorage() else {
+            downloadNotice = OfflineDownloadManager.lowStorageNotice
+            return
+        }
         if let ctx = session.activeDownloadContext {
-            offlineDownloads.startDownload(film: film, variant: variant, source: ctx.source, subtitle: ctx.subtitle)
+            offlineDownloads.startDownload(
+                film: film,
+                variant: variant,
+                source: ctx.source,
+                subtitle: ctx.subtitle,
+                preloadedSubtitleText: ctx.preloadedSubtitleText
+            )
         } else if let ssr = page.metadata?.media {
             offlineDownloads.startDownload(film: film, variant: variant, ssrMedia: ssr)
         } else {

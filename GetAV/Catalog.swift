@@ -132,6 +132,7 @@ struct FilmSSRMedia: Decodable, Sendable, Equatable {
     let origins: [String]
     let playlists: [URL]
     let subtitles: [FilmSSRSubtitle]
+    let subDiag: String?
     let variants: [FilmSSRVariant]
     let sourceLines: [FilmSSRSourceLine]
 }

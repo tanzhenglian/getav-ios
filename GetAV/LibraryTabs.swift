@@ -1043,12 +1043,16 @@ private struct MineView: View {
                                     if let pending = pendingHistoryDownload,
                                        pending.film.libraryKey == entry.film.libraryKey {
                                         CompactOfflineQualityPopover(variants: pending.variants) { variant in
+                                            pendingHistoryDownload = nil
+                                            guard offlineDownloads.hasEnoughFreeStorage() else {
+                                                historyDownloadNotice = OfflineDownloadManager.lowStorageNotice
+                                                return
+                                            }
                                             offlineDownloads.startDownload(
                                                 film: pending.film,
                                                 variant: variant,
                                                 ssrMedia: pending.media
                                             )
-                                            pendingHistoryDownload = nil
                                         }
                                     }
                                 }

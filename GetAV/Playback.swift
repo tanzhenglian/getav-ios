@@ -170,6 +170,7 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
     private var cookieSync: Task<Void, Never>?
     private var subtitleTask: Task<Void, Never>?
     private var subtitleCues: [SubtitleCue] = []
+    private var activeSubtitleRawVTT: String?
     private var rawVariants: [VideoQualityOption] = []
     private var playingSince: Date?
     private var lastFailure: String?
@@ -189,9 +190,9 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         OfflineDownloadManager.selectableVariants(from: rawVariants)
     }
 
-    var activeDownloadContext: (source: FilmSource, subtitle: SubtitleTrack?)? {
+    var activeDownloadContext: (source: FilmSource, subtitle: SubtitleTrack?, preloadedSubtitleText: String?)? {
         guard let source else { return nil }
-        return (source, selectedSubtitleTrack ?? subtitleTracks.first)
+        return (source, selectedSubtitleTrack ?? subtitleTracks.first, activeSubtitleRawVTT)
     }
     enum SeekSource: String {
         case slider, skip, jump, restore, other
@@ -485,17 +486,19 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         subtitleTask?.cancel()
         subtitleTask = nil
         subtitleCues = []
+        activeSubtitleRawVTT = nil
         activeSubtitleText = nil
         guard let track, let source else { return }
         subtitleTask = Task { [weak self] in
-            let cues = await Self.fetchSubtitles(track: track, source: source)
+            let loaded = await Self.fetchSubtitles(track: track, source: source)
             guard let self, !Task.isCancelled, self.selectedSubtitleTrack?.id == track.id else { return }
-            self.subtitleCues = cues
+            self.subtitleCues = loaded.cues
+            self.activeSubtitleRawVTT = loaded.rawVTT
             self.refreshActiveSubtitle(at: self.timeline.elapsed)
         }
     }
 
-    private static func fetchSubtitles(track: SubtitleTrack, source: FilmSource) async -> [SubtitleCue] {
+    private static func fetchSubtitles(track: SubtitleTrack, source: FilmSource) async -> (cues: [SubtitleCue], rawVTT: String?) {
         var req = source.request(track.url, method: "GET", range: nil, allowGzip: true, cookies: source.cookies)
         req.timeoutInterval = 15
         let config = URLSessionConfiguration.ephemeral
@@ -510,15 +513,19 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             guard (200..<300).contains(code) else {
                 PlaybackDiag.log("SUB_FAIL status=\(code) url=\(track.url.lastPathComponent)")
-                return []
+                return ([], nil)
+            }
+            guard OfflineDownloadManager.isValidWebVTT(data) else {
+                PlaybackDiag.log("SUB_INVALID status=\(code) bytes=\(data.count) url=\(track.url.lastPathComponent)")
+                return ([], nil)
             }
             let text = String(decoding: data, as: UTF8.self)
             let cues = WebVTTParser.parse(text)
             PlaybackDiag.log("SUB_OK status=\(code) bytes=\(data.count) cues=\(cues.count) url=\(track.url.lastPathComponent)")
-            return cues
+            return (cues, text)
         } catch {
             PlaybackDiag.log("SUB_ERR err=\(error.localizedDescription) url=\(track.url.lastPathComponent)")
-            return []
+            return ([], nil)
         }
     }
 
@@ -738,6 +745,9 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
             let label = sub.label.isEmpty ? "字幕" : sub.label
             return SubtitleTrack(url: sub.url, label: label, lang: sub.lang.isEmpty ? "zh" : sub.lang)
         }
+        if tracks.isEmpty, let diag = ssr.subDiag, !diag.isEmpty {
+            PlaybackDiag.log("SUB_EMPTY_SSR \(diag)")
+        }
         return (result, tracks, displayOptions, fixedVariants, parsedLines)
     }
 
@@ -909,6 +919,9 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
             syntheticMasterPlaylist: syntheticMaster
         )
         guard result.permits(primaryURL) else { return nil }
+        if tracks.isEmpty, let diag = value["subDiag"] as? String, !diag.isEmpty {
+            PlaybackDiag.log("SUB_EMPTY_WV \(diag)")
+        }
         return (result, tracks, displayOptions, fixedVariants, parsedLines)
     }
 
@@ -1237,7 +1250,7 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
                 relay?.prepareForSeek(to: target, sequence: request, preferFastStartVariant: useAuto480Recovery)
             }
         }
-        let tolerance = CMTime(seconds: 1.0, preferredTimescale: 600)
+        let tolerance = source == .jump ? CMTime.zero : CMTime(seconds: 1.0, preferredTimescale: 600)
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: tolerance,
                     toleranceAfter: tolerance) { [weak self] finished in
             Task { @MainActor in
@@ -1517,6 +1530,7 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         subtitleTask?.cancel()
         subtitleTask = nil
         subtitleCues = []
+        activeSubtitleRawVTT = nil
         activeSubtitleText = nil
         qualityOptions = []
         rawVariants = []

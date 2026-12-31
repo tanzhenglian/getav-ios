@@ -86,19 +86,57 @@
   function subtitlePriority(track) {
     const u = (track.url || "").toLowerCase();
     const lang = (track.lang || "").toLowerCase();
-    if (/\/refined\/zh\.vtt(?:\?|$)/.test(u)) return 100;
-    if (/\/refined\/zh[-_]?tw\.vtt(?:\?|$)/.test(u)) return 90;
-    if (/\/refined\/[^/]+\.vtt(?:\?|$)/.test(u)) return 80;
+    const label = (track.label || "").toLowerCase();
+    if (/\/refined\/zh\.vtt(?:\?|$)/.test(u) || label.includes("精校中字")) return 100;
+    if (/\/refined\/zh[-_]?tw\.vtt(?:\?|$)/.test(u) || label.includes("精校繁中")) return 90;
+    if (/\/refined\/[^/]+\.vtt(?:\?|$)/.test(u) || label.includes("精校")) return 80;
     if (/\/zh\.vtt(?:\?|$)/.test(u) || lang === "zh" || lang === "zh-cn" || lang === "zh-hans") return 60;
     if (/\/zh[-_]?tw\.vtt(?:\?|$)/.test(u) || lang === "zh-hant" || lang === "zh-tw") return 50;
     return 10;
   }
 
-  function collectSubtitles(main) {
+  function findFiberMovie(anchorEl) {
+    const startNodes = [anchorEl, document.querySelector(widget), document.querySelector("video")].filter(Boolean);
+    for (const node of startNodes) {
+      try {
+        const fk = Object.keys(node).find(k => k.indexOf("__reactFiber") === 0);
+        if (!fk) continue;
+        let cur = node[fk];
+        for (let i = 0; i < 45 && cur; i++, cur = cur.return) {
+          const m = cur.memoizedProps?.movie;
+          if (m && typeof m === "object" && (Array.isArray(m.videoSources) || Array.isArray(m.subtitles))) {
+            return m;
+          }
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  function normalizeSubUrl(raw, rootRelative = true) {
+    if (!raw || typeof raw !== "string") return "";
+    const cleaned = raw.trim().replace(/\\\//g, "/").replace(/\\u0026/gi, "&").replace(/\\u002f/gi, "/");
+    if (!cleaned) return "";
+    if (!rootRelative || /^https?:\/\//i.test(cleaned) || cleaned.startsWith("/")) return cleaned;
+    return "/" + cleaned;
+  }
+
+  function isSameSiteSubtitleProxy(href) {
+    try {
+      const parsed = new URL(href);
+      return parsed.origin === location.origin && /^\/api\/subtitle-proxy(?:\/|$)/i.test(parsed.pathname);
+    } catch {
+      return false;
+    }
+  }
+
+  function collectSubtitles(main, fiberMovie) {
     const byUrl = new Map();
-    const addTrack = (rawUrl, label, lang) => {
-      const u = mediaURL(rawUrl);
+    const addTrack = (rawUrl, label, lang, rootRelative = true, allowProxy = false) => {
+      const u = mediaURL(normalizeSubUrl(rawUrl, rootRelative));
       if (!u) return;
+      const isVtt = /\.vtt(?:\?|$)/i.test(u);
+      if (!isVtt && !(allowProxy && isSameSiteSubtitleProxy(u))) return;
       const lower = u.toLowerCase();
       const detectedLang = lang || (/\/zh[-_]?tw\.vtt/.test(lower) ? "zh-Hant" : /\/zh\.vtt/.test(lower) ? "zh" : "und");
       const detectedLabel = /\/refined\/zh\.vtt/.test(lower)
@@ -110,14 +148,32 @@
         byUrl.set(u, {url: u, label: detectedLabel, lang: detectedLang});
       }
     };
-    if (main) {
-      for (const t of main.querySelectorAll("track[src]")) {
-        addTrack(t.getAttribute("src"), t.label, t.srclang);
+    const ingestSubtitleObjects = list => {
+      if (!Array.isArray(list)) return;
+      for (const s of list) {
+        if (!s || typeof s !== "object") continue;
+        const candidate = s.filePath || s.path || s.url || s.src || "";
+        if (candidate) {
+          const lang = String(s.language || s.lang || "").trim();
+          const isRefined = String(s.source || "").toLowerCase() === "refined";
+          const lbl = isRefined && /^zh[-_]?tw|^zh[-_]?hant/i.test(lang)
+            ? "AI 精校繁中"
+            : isRefined && /^zh/i.test(lang)
+              ? "AI 精校中字"
+              : String(s.label || "");
+          addTrack(candidate, lbl, lang, true, true);
+        }
       }
+    };
+    const resolvedFiber = fiberMovie || findFiberMovie(main);
+    ingestSubtitleObjects(resolvedFiber?.subtitles);
+    ingestSubtitleObjects(parseScriptJsonArray("subtitles"));
+    for (const t of document.querySelectorAll("track[src]")) {
+      addTrack(t.getAttribute("src"), t.label || t.getAttribute("label") || "", t.srclang || t.getAttribute("srclang") || "", false, true);
     }
     for (const e of performance.getEntriesByType("resource")) {
-      if (/\.vtt(?:\?|$)/i.test(e.name)) {
-        addTrack(e.name, "", "");
+      if (/\.vtt(?:\?|$)/i.test(e.name) || isSameSiteSubtitleProxy(e.name)) {
+        addTrack(e.name, "", "", true, true);
       }
     }
     try {
@@ -129,12 +185,39 @@
         .replace(/\\u002f/gi, "/");
       const vttMatches = scriptText.match(/https?:\/\/[^"'\\\s]+\.vtt(?:\?[^"'\\\s]*)?/gi) || [];
       for (const raw of vttMatches) {
-        addTrack(raw, "", "");
+        addTrack(raw, "", "", true, false);
+      }
+      const relVttRe = /["'](\/[^"'\\\s]+\.vtt(?:\?[^"'\\\s]*)?)["']/gi;
+      let relMatch;
+      while ((relMatch = relVttRe.exec(scriptText)) !== null) {
+        addTrack(relMatch[1], "", "", true, false);
+      }
+      const proxyRe = /["'](\/api\/subtitle-proxy[^"'\\\s]*)["']/gi;
+      let proxyMatch;
+      while ((proxyMatch = proxyRe.exec(scriptText)) !== null) {
+        addTrack(proxyMatch[1], "", "", true, true);
       }
     } catch {}
     return [...byUrl.values()]
       .sort((a, b) => subtitlePriority(b) - subtitlePriority(a))
       .slice(0, 8);
+  }
+
+  function buildSubDiag(main, fiberMovie) {
+    try {
+      const f = fiberMovie || findFiberMovie(main);
+      const arr = parseScriptJsonArray("subtitles");
+      const tracks = document.querySelectorAll("track").length;
+      const fSubs = Array.isArray(f?.subtitles) ? f.subtitles : [];
+      const first = fSubs[0] || arr[0] || null;
+      const rawPath = first && typeof first === "object"
+        ? String(first.filePath || first.path || first.url || first.src || "")
+        : "";
+      const pathKind = !rawPath ? "none" : rawPath.split("?")[0].slice(0, 48);
+      return `fiber=${fSubs.length} arr=${arr.length} track=${tracks} path=${pathKind}`;
+    } catch {
+      return "";
+    }
   }
 
   function sourceFamily(rawType) {
@@ -216,37 +299,63 @@
     return null;
   }
 
-  function parseVideoSourcesFromScripts() {
+  function findArrayStartAfterKey(content, afterKeyIdx) {
+    let i = afterKeyIdx;
+    while (i < content.length && /\s/.test(content[i])) i++;
+    if (content[i] !== ":") return -1;
+    i++;
+    while (i < content.length && /\s/.test(content[i])) i++;
+    return content[i] === "[" ? i : -1;
+  }
+
+  function parseScriptJsonArray(key) {
     const scripts = [...document.querySelectorAll("script")];
+    const escapedKey = `\\"${key}\\"`;
+    const rawKey = `"${key}"`;
     for (const s of scripts) {
       const content = s.textContent || "";
-      if (!content.includes("videoSources")) continue;
-      // 支持 Next.js RSC 转义串（\"videoSources\":[...]）与普通 JSON（"videoSources":[...]）
-      const escapedIdx = content.indexOf('\\"videoSources\\":[');
-      if (escapedIdx >= 0) {
-        const start = content.indexOf("[", escapedIdx);
-        const slice = extractJsonArrayAt(content, start, true);
-        if (slice) {
-          try {
-            const decoded = JSON.parse('"' + slice + '"');
-            const parsed = JSON.parse(decoded);
-            if (Array.isArray(parsed) && parsed.length) return parsed;
-          } catch {}
+      if (!content.includes(key)) continue;
+      let searchFrom = 0;
+      while (searchFrom < content.length) {
+        const escapedIdx = content.indexOf(escapedKey, searchFrom);
+        if (escapedIdx < 0) break;
+        const afterKey = escapedIdx + escapedKey.length;
+        const start = findArrayStartAfterKey(content, afterKey);
+        if (start >= 0) {
+          const slice = extractJsonArrayAt(content, start, true);
+          if (slice) {
+            try {
+              const decoded = JSON.parse('"' + slice + '"');
+              const parsed = JSON.parse(decoded);
+              if (Array.isArray(parsed) && parsed.length) return parsed;
+            } catch {}
+          }
         }
+        searchFrom = afterKey;
       }
-      const rawIdx = content.indexOf('"videoSources":[');
-      if (rawIdx >= 0) {
-        const start = content.indexOf("[", rawIdx);
-        const slice = extractJsonArrayAt(content, start, false);
-        if (slice) {
-          try {
-            const parsed = JSON.parse(slice);
-            if (Array.isArray(parsed) && parsed.length) return parsed;
-          } catch {}
+      searchFrom = 0;
+      while (searchFrom < content.length) {
+        const rawIdx = content.indexOf(rawKey, searchFrom);
+        if (rawIdx < 0) break;
+        const afterKey = rawIdx + rawKey.length;
+        const start = findArrayStartAfterKey(content, afterKey);
+        if (start >= 0) {
+          const slice = extractJsonArrayAt(content, start, false);
+          if (slice) {
+            try {
+              const parsed = JSON.parse(slice);
+              if (Array.isArray(parsed) && parsed.length) return parsed;
+            } catch {}
+          }
         }
+        searchFrom = afterKey;
       }
     }
     return [];
+  }
+
+  function parseVideoSourcesFromScripts() {
+    return parseScriptJsonArray("videoSources");
   }
 
   function extractStructuredSourceLines(observedRecords) {
@@ -419,6 +528,8 @@
         const u = mediaURL(e.name);
         if (u && /\.(?:m3u8|m4s|mp4|ts|aac|vtt)$/i.test(new URL(u).pathname)) origins.add(new URL(u).origin);
       }
+      const fiberMovie = findFiberMovie(main);
+      const subs = collectSubtitles(main, fiberMovie);
       return {
         kind: "media",
         url: primary.url,
@@ -428,7 +539,8 @@
         cors: true,
         origins: [...origins],
         playlists: [...playlists],
-        subtitles: collectSubtitles(main),
+        subtitles: subs,
+        subDiag: subs.length ? "" : buildSubDiag(main, fiberMovie),
         variants: primary.variants,
         sourceLines: structuredLines
       };
@@ -482,6 +594,8 @@
         const u = mediaURL(e.name);
         if (u && /\.(?:m3u8|m4s|mp4|ts|aac|vtt)$/i.test(new URL(u).pathname)) origins.add(new URL(u).origin);
       }
+      const fiberMovie = findFiberMovie(main);
+      const subs = collectSubtitles(main, fiberMovie);
       return {
         kind: "media",
         url,
@@ -491,7 +605,8 @@
         cors: !!chosen || (main && main.crossOrigin !== null),
         origins: [...origins],
         playlists: [...playlists],
-        subtitles: collectSubtitles(main),
+        subtitles: subs,
+        subDiag: subs.length ? "" : buildSubDiag(main, fiberMovie),
         variants,
         sourceLines: []
       };

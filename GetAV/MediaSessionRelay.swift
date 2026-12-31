@@ -251,6 +251,9 @@ final class VideoDiskCache: @unchecked Sendable {
         let lowerHost = components?.host?.lowercased()
         components?.scheme = lowerScheme
         components?.host = lowerHost
+        if (lowerScheme == "https" && components?.port == 443) || (lowerScheme == "http" && components?.port == 80) {
+            components?.port = nil
+        }
         components?.fragment = nil
         if let items = components?.queryItems, !items.isEmpty {
             let kept = items
