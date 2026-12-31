@@ -142,7 +142,7 @@ private final class AtomicInt: @unchecked Sendable {
 struct VerifyOfflineManagerMain {
     static func main() async {
         await runAllTests()
-        print("[PASS] OfflineDownloadManager regression suite (all 6 Codex review scenarios + baseline)")
+        print("[PASS] OfflineDownloadManager regression suite (all 7 Codex review scenarios + baseline)")
     }
 
     @MainActor
@@ -363,6 +363,50 @@ struct VerifyOfflineManagerMain {
             // nil capacity (unknown OS value) should allow
             let mgrNil = makeManager(name: "nil-storage", nilCapacity: true)
             precondition(mgrNil.hasEnoughFreeStorage() == true, "nil capacity should return true")
+        }
+
+        // 7. P2 (Re-review): Pause after 1/2 completed -> 0ms immediate resume (3 rounds)
+        // Must NOT regress completedSegments to 0 and MUST NOT re-download seg-0.ts (fetchCount == 1)
+        for round in 1...3 {
+            let seg0Fetches = AtomicInt(0)
+            let dir = baseTmp.appending(path: "immediate-resume-no-redownload-\(round)", directoryHint: .isDirectory)
+            let mgr = OfflineDownloadManager(
+                rootDirectory: dir,
+                readDiskManifest: { _ in nil },
+                readDiskSegment: { _ in nil },
+                dataFetcher: { url, _, _, _ in
+                    if url.path.hasSuffix(".m3u8") {
+                        try await Task.sleep(for: .milliseconds(20))
+                        return (Data(sampleM3U8.utf8), url)
+                    }
+                    if url.lastPathComponent == "seg-0.ts" {
+                        seg0Fetches.increment()
+                        try await Task.sleep(for: .milliseconds(40))
+                        return (segData, url)
+                    }
+                    try await Task.sleep(for: .milliseconds(400))
+                    return (segData, url)
+                },
+                subtitleFetcher: { _, _ in sampleVTT },
+                cookieLoader: { _ in [] },
+                capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+            )
+            mgr.startDownload(film: film, variant: variant, source: source, subtitle: subtitle)
+            try? await Task.sleep(for: .milliseconds(140))
+            precondition(mgr.record(for: film)?.completedSegments == 1,
+                         "Round \(round): expected 1 completed segment before pause, got \(String(describing: mgr.record(for: film)))")
+            mgr.pause(filmKey: film.libraryKey)
+            mgr.resume(filmKey: film.libraryKey) // 0ms immediate resume!
+            try? await Task.sleep(for: .milliseconds(25))
+            let afterResumeCount = mgr.record(for: film)?.completedSegments ?? -1
+            precondition(afterResumeCount >= 1,
+                         "Round \(round): completedSegments regressed to \(afterResumeCount) after immediate resume")
+            try? await Task.sleep(for: .milliseconds(550))
+            let finalRec = mgr.record(for: film)
+            precondition(finalRec?.status == .completed && finalRec?.completedSegments == 2 && finalRec?.downloadedBytes == 16,
+                         "Round \(round): expected 2/2 16 bytes completed, got \(String(describing: finalRec))")
+            precondition(seg0Fetches.get() == 1,
+                         "Round \(round): seg-0.ts must only be fetched ONCE, got \(seg0Fetches.get())")
         }
     }
 }

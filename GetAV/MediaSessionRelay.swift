@@ -1869,13 +1869,36 @@ final class MediaSessionRelay: @unchecked Sendable {
         if let pending = pendingSeekTargetURL {
             keepSet.insert(pending)
         }
+        let currentEntry: SegmentTimelineEntry? = segmentTimelines[location.playlist].flatMap { timeline in
+            location.index < timeline.count ? timeline[location.index] : nil
+        }
         let staleURLs = prefetchByURL.compactMap { url, entry -> URL? in
             // 仅清理过期媒体分片，绝不误杀刚预热的 AES-128 密钥或当前有效 Seek 目标分片
-            guard segmentIndex[url] != nil else { return nil }
-            return (!keepSet.contains(url) && entry.transfer.waiters.isEmpty && entry.transfer.streamedWaiters.isEmpty) ? url : nil
+            guard let otherLoc = segmentIndex[url] else { return nil }
+            guard !keepSet.contains(url),
+                  entry.transfer.waiters.isEmpty,
+                  entry.transfer.streamedWaiters.isEmpty else { return nil }
+            // ABR 升降档试探期间，若其他画质已有响应/数据的在途分片正好落在紧邻播放窗口内（[当前-2s, 当前+18s]），
+            // 允许其顺手下完入缓存，避免切档回退时把同一临近分片反复掐断重拉导致缓冲掏空；远距 Seek 仍立即清理。
+            if otherLoc.playlist != location.playlist,
+               let currentEntry,
+               (entry.transfer.response != nil || !entry.transfer.data.isEmpty),
+               let otherTimeline = segmentTimelines[otherLoc.playlist],
+               otherLoc.index < otherTimeline.count {
+                let otherEntry = otherTimeline[otherLoc.index]
+                let windowStart = currentEntry.start - 2.0
+                let windowEnd = currentEntry.end + 18.0
+                if otherEntry.end >= windowStart && otherEntry.start <= windowEnd {
+                    return nil
+                }
+            }
+            return url
         }
         for url in staleURLs {
             if let entry = prefetchByURL.removeValue(forKey: url) {
+                let cancelledQ = qualityTag(for: url)
+                let cancelledSeg = segmentIndex[url]?.index ?? -1
+                let rxBytes = entry.transfer.data.count
                 entry.transfer.aborted = true
                 entry.transfer.hedgeWork?.cancel()
                 entry.transfer.hedgeWork = nil
@@ -1891,6 +1914,7 @@ final class MediaSessionRelay: @unchecked Sendable {
                 }
                 RelayTransport.shared.unregister(compositeKeys: cancelKeys)
                 entry.task.cancel()
+                PlaybackDiag.log("PREFETCH_CANCEL q=\(cancelledQ) seg=\(cancelledSeg) rx=\(rxBytes) anchorQ=\(qualityTag(for: current)) anchorSeg=\(location.index)")
             }
         }
     }

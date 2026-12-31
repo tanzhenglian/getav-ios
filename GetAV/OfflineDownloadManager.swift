@@ -299,6 +299,7 @@ final class OfflineDownloadManager: ObservableObject {
     private let capacityProvider: CapacityProvider
     private var activeTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     private var lastTasks: [String: Task<Void, Never>] = [:]
+    private var latestVerifiedPlans: [String: (folderURL: URL, plan: OfflineDownloadPlan)] = [:]
     private var preloadedSubtitles: [String: Data] = [:]
     private let uriPattern = try! NSRegularExpression(pattern: #"(?<![A-Z0-9-])URI="([^"]+)""#)
 
@@ -529,6 +530,7 @@ final class OfflineDownloadManager: ObservableObject {
         let key = film.libraryKey
         let previousTask = activeTasks.removeValue(forKey: key)?.task ?? lastTasks[key]
         previousTask?.cancel()
+        latestVerifiedPlans.removeValue(forKey: key)
 
         if let rawVTT = preloadedSubtitleText, let data = rawVTT.data(using: .utf8), Self.isValidWebVTT(data) {
             preloadedSubtitles[key] = data
@@ -640,6 +642,10 @@ final class OfflineDownloadManager: ObservableObject {
     func pause(filmKey: String) {
         let running = activeTasks.removeValue(forKey: filmKey)
         running?.task.cancel()
+        if let snapshot = latestVerifiedPlans[filmKey],
+           FileManager.default.fileExists(atPath: snapshot.folderURL.path) {
+            try? writePlan(snapshot.plan, to: snapshot.folderURL)
+        }
         mutateRecord(filmKey) { rec in
             if rec.status == .downloading {
                 rec.status = .paused
@@ -663,8 +669,8 @@ final class OfflineDownloadManager: ObservableObject {
         }
         let dir = movieDirectory(for: existing)
         let planURL = dir.appending(path: "manifest_source.json", directoryHint: .notDirectory)
-        guard let data = try? Data(contentsOf: planURL),
-              let plan = try? JSONDecoder().decode(OfflineDownloadPlan.self, from: data) else {
+        guard let initialData = try? Data(contentsOf: planURL),
+              (try? JSONDecoder().decode(OfflineDownloadPlan.self, from: initialData)) != nil else {
             mutateRecord(filmKey) { rec in
                 rec.status = .failed
                 rec.errorMessage = "缺少断点信息，请删除后重新缓存"
@@ -688,6 +694,31 @@ final class OfflineDownloadManager: ObservableObject {
                 await previousTask.value
             }
             guard let self, !Task.isCancelled, self.isCurrentTask(filmKey, token: token) else { return }
+            guard let freshData = try? Data(contentsOf: planURL),
+                  var plan = try? JSONDecoder().decode(OfflineDownloadPlan.self, from: freshData) else {
+                self.activeTasks.removeValue(forKey: filmKey)
+                self.mutateRecord(filmKey) { rec in
+                    rec.status = .failed
+                    rec.errorMessage = "缺少断点信息，请删除后重新缓存"
+                    rec.updatedAt = Date()
+                }
+                self.saveIndex()
+                return
+            }
+            if let snapshot = self.latestVerifiedPlans[filmKey],
+               snapshot.plan.playlistURL == plan.playlistURL,
+               snapshot.plan.segmentURLs == plan.segmentURLs {
+                if let snapSegs = snapshot.plan.segmentSizes {
+                    var merged = plan.segmentSizes ?? [:]
+                    for (idx, size) in snapSegs { merged[idx] = size }
+                    plan.segmentSizes = merged
+                }
+                if let snapAssets = snapshot.plan.assetSizes {
+                    var merged = plan.assetSizes ?? [:]
+                    for (name, size) in snapAssets { merged[name] = size }
+                    plan.assetSizes = merged
+                }
+            }
             if plan.segmentURLs.isEmpty {
                 let origins = Set([FilmSource.origin(plan.playlistURL), FilmSource.origin(plan.pageURL)])
                     .union(plan.subtitleURL.map { [FilmSource.origin($0)] } ?? [])
@@ -725,6 +756,7 @@ final class OfflineDownloadManager: ObservableObject {
     func delete(filmKey: String) {
         let running = activeTasks.removeValue(forKey: filmKey)?.task ?? lastTasks.removeValue(forKey: filmKey)
         lastTasks.removeValue(forKey: filmKey)
+        latestVerifiedPlans.removeValue(forKey: filmKey)
         running?.cancel()
         preloadedSubtitles.removeValue(forKey: filmKey)
         let dir = record(forKey: filmKey).map { movieDirectory(for: $0) }
@@ -745,6 +777,7 @@ final class OfflineDownloadManager: ObservableObject {
         let runningTasks = Array(activeTasks.values.map(\.task)) + Array(lastTasks.values)
         activeTasks.removeAll()
         lastTasks.removeAll()
+        latestVerifiedPlans.removeAll()
         for task in runningTasks { task.cancel() }
         preloadedSubtitles.removeAll()
         let dirs = records.map { movieDirectory(for: $0) }
@@ -905,6 +938,13 @@ final class OfflineDownloadManager: ObservableObject {
             playlists: [plan.playlistURL]
         )
 
+        func syncVerifiedSnapshot() {
+            guard isCurrentTask(filmKey, token: token) else { return }
+            plan.segmentSizes = verifiedSegmentSizes
+            plan.assetSizes = verifiedAssetSizes
+            latestVerifiedPlans[filmKey] = (folderURL, plan)
+        }
+
         func persistPlanSizes() {
             guard activeTasks[filmKey] == nil || isCurrentTask(filmKey, token: token) else { return }
             guard FileManager.default.fileExists(atPath: folderURL.path) else { return }
@@ -951,6 +991,7 @@ final class OfflineDownloadManager: ObservableObject {
                     }
                     try assetData.write(to: targetFile, options: .atomic)
                     verifiedAssetSizes[asset.fileName] = Int64(assetData.count)
+                    syncVerifiedSnapshot()
                     persistPlanSizes()
                 }
             }
@@ -1067,6 +1108,7 @@ final class OfflineDownloadManager: ObservableObject {
                         throw CancellationError()
                     }
                     verifiedSegmentSizes[result.index] = result.bytes
+                    syncVerifiedSnapshot()
                     completed += 1
                     totalBytes += result.bytes
                     mutateRecord(filmKey) { rec in
@@ -1091,6 +1133,7 @@ final class OfflineDownloadManager: ObservableObject {
             }
 
             try? FileManager.default.removeItem(at: folderURL.appending(path: "manifest_source.json", directoryHint: .notDirectory))
+            latestVerifiedPlans.removeValue(forKey: filmKey)
             preloadedSubtitles.removeValue(forKey: filmKey)
             mutateRecord(filmKey) { rec in
                 rec.status = .completed
