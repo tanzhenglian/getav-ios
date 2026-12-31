@@ -120,6 +120,7 @@ enum ListingFilterContext: Equatable, Sendable {
     case subtitle
     case fourK
     case search
+    case starDetail
     case scoped
 
     private static let siteLocales: Set<String> = [
@@ -151,6 +152,9 @@ enum ListingFilterContext: Equatable, Sendable {
         if head == "search" {
             return .search
         }
+        if head == "stars" {
+            return .starDetail
+        }
         return .scoped
     }
 
@@ -170,11 +174,19 @@ enum ListingFilterContext: Equatable, Sendable {
         self != .fourK
     }
 
+    var sortQueryParameterName: String {
+        switch self {
+        case .starDetail: "sortBy"
+        default: "sort"
+        }
+    }
+
     var defaultSortValue: String {
         switch self {
         case .latest: "releaseDate"
         case .hot: "daily"
         case .search: ""
+        case .starDetail: "date"
         case .censored, .uncensored, .subtitle, .fourK, .scoped: "latest"
         }
     }
@@ -205,6 +217,15 @@ enum ListingFilterContext: Equatable, Sendable {
                 FilmSortOption(value: "favorites", title: "最多收藏"),
                 FilmSortOption(value: "rating", title: "最高评分"),
                 FilmSortOption(value: "releaseDate", title: "发行日期"),
+                FilmSortOption(value: "duration", title: "时长")
+            ]
+        case .starDetail:
+            [
+                FilmSortOption(value: "date", title: "发行日期"),
+                FilmSortOption(value: "latest", title: "最新"),
+                FilmSortOption(value: "popular", title: "最热"),
+                FilmSortOption(value: "favorites", title: "最多收藏"),
+                FilmSortOption(value: "rating", title: "最高评分"),
                 FilmSortOption(value: "duration", title: "时长")
             ]
         case .censored, .uncensored, .subtitle, .fourK, .scoped:
@@ -265,7 +286,13 @@ struct FilmListingFilterState: Equatable, Sendable {
         }
 
         let validSortValues = Set(context.sortOptions.map(\.value))
-        if let rawSort = value(for: "sort"), !rawSort.isEmpty, validSortValues.contains(rawSort) {
+        let rawSort: String? = switch context {
+        case .starDetail:
+            [value(for: "sortBy"), value(for: "sort")].compactMap { $0 }.first { !$0.isEmpty }
+        default:
+            value(for: "sort")
+        }
+        if let rawSort, !rawSort.isEmpty, validSortValues.contains(rawSort) {
             state.sort = rawSort
         } else {
             state.sort = context.defaultSortValue
@@ -398,6 +425,7 @@ struct FilmListingFilterState: Equatable, Sendable {
         ]
         if context == .subtitle { managedKeys.insert("type") }
         if context == .censored || context == .uncensored { managedKeys.insert("source") }
+        if context == .starDetail { managedKeys.insert("sortBy") }
 
         var items = (parts.queryItems ?? []).filter { !managedKeys.contains($0.name) }
 
@@ -419,7 +447,7 @@ struct FilmListingFilterState: Equatable, Sendable {
         }
 
         if !sort.isEmpty {
-            items.append(URLQueryItem(name: "sort", value: sort))
+            items.append(URLQueryItem(name: context.sortQueryParameterName, value: sort))
         }
         if context.supportsCensorship && censorship != .all {
             items.append(URLQueryItem(name: "censorship", value: censorship.rawValue))

@@ -482,6 +482,26 @@ func runSuite() async {
     let builtCensored = censoredState.applying(to: censoredURL, context: censoredCtx).absoluteString
     precondition(builtCensored.contains("source=uc") && builtCensored.contains("4k=1") && !builtCensored.contains("censorship=") && !builtCensored.contains("uc=1"))
 
+    // Actor detail (/zh/stars/{id}): defaults to GetAV DEFAULT_DIRECTORY_SORT ("date"), supports sortBy/sort, writes sortBy
+    let starURL = URL(string: "https://getav.ws/zh/stars/440")!
+    let starCtx = ListingFilterContext.resolve(from: starURL)!
+    precondition(starCtx == .starDetail, "Expected .starDetail context for /zh/stars/440, got \\(starCtx)")
+    var starState = FilmListingFilterState.parse(from: starURL, context: starCtx)
+    precondition(starState.sort == "date", "Expected default actor sort 'date', got \\(starState.sort)")
+    precondition(starCtx.sortOptions.first == FilmSortOption(value: "date", title: "发行日期"), "Expected release date first for actor detail")
+    let starLegacySortURL = URL(string: "https://getav.ws/zh/stars/440?sort=popular")!
+    precondition(FilmListingFilterState.parse(from: starLegacySortURL, context: starCtx).sort == "popular", "Expected sort= fallback on actor detail")
+    let starPrecedenceURL = URL(string: "https://getav.ws/zh/stars/440?sort=popular&sortBy=latest")!
+    precondition(FilmListingFilterState.parse(from: starPrecedenceURL, context: starCtx).sort == "latest", "Expected sortBy precedence on actor detail")
+    starState.sort = "latest"
+    let starBuiltLatest = starState.applying(to: starLegacySortURL, context: starCtx)
+    let starLatestQ = Dictionary(uniqueKeysWithValues: (URLComponents(url: starBuiltLatest, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+    precondition(starLatestQ["sortBy"] == "latest" && starLatestQ["sort"] == nil, "Expected canonical sortBy=latest with stale sort cleared, got \\(starLatestQ)")
+    starState.sort = "date"
+    let starBuiltDate = starState.applying(to: starBuiltLatest, context: starCtx)
+    let starDateQ = Dictionary(uniqueKeysWithValues: (URLComponents(url: starBuiltDate, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+    precondition(starDateQ["sortBy"] == "date" && starDateQ["sort"] == nil, "Expected canonical sortBy=date, got \\(starDateQ)")
+
     // --- Real production ActorDirectoryCache.merge, ActorDirectoryIndex & StarsAPIClient tests ---
     let existing = [
         ActorDirectoryCache.Item(id: "A", name: "三上悠亚", avatar: "/old-a.jpg"),
