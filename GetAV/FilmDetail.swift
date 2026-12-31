@@ -1,7 +1,7 @@
 import SwiftUI
 import WebKit
 
-/// 播放与详情一体化页面：顶部固定 16:9 双模播放器（原生 AVPlayer + AirPlay + 精校字幕 / 内嵌网页播放器），下方独立滚动浏览简介、演员标签与相似推荐。
+/// 播放与详情一体化页面：顶部固定 16:9 原生播放器（AVPlayer + AirPlay + 精校字幕），下方独立滚动浏览简介、演员标签与相似推荐。
 struct FilmDetail: View {
     private let original: Film
     let openDetail: (Film) -> Void
@@ -113,8 +113,6 @@ struct FilmDetail: View {
             if case .error = mode {
                 immersive = false
                 saveProgress()
-            } else if mode == .webPlayer {
-                immersive = false
             }
         }
         .onChange(of: rate) { _, value in session.setRate(value) }

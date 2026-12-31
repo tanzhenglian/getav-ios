@@ -121,7 +121,12 @@
       }
     }
     try {
-      const scriptText = [...document.querySelectorAll("script")].map(s => s.textContent || "").join("\n");
+      const scriptText = [...document.querySelectorAll("script")]
+        .map(s => s.textContent || "")
+        .join("\n")
+        .replace(/\\\//g, "/")
+        .replace(/\\u0026/gi, "&")
+        .replace(/\\u002f/gi, "/");
       const vttMatches = scriptText.match(/https?:\/\/[^"'\\\s]+\.vtt(?:\?[^"'\\\s]*)?/gi) || [];
       for (const raw of vttMatches) {
         addTrack(raw, "", "");

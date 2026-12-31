@@ -145,7 +145,7 @@ private struct FilmExcerpt: View {
             switch session.mode {
             case .native: VideoLayer(player: session.player, gravity: .resizeAspectFill)
             case .loading: ProgressView().tint(.white)
-            case .webPlayer, .error:
+            case .error:
                 Text("预览不可用").font(.caption.bold())
                     .padding(6).background(.black.opacity(0.7), in: .capsule)
             }

@@ -875,6 +875,7 @@ final class MediaSessionRelay: @unchecked Sendable {
     private var prefetchByURL: [URL: (task: URLSessionDataTask, key: Int, transfer: PrefetchTransfer)] = [:]
     private var prefetchByTaskID: [Int: PrefetchTransfer] = [:]
     private var prefetchHedgeByTaskID: [Int: PrefetchTransfer] = [:]
+    private var skippedPrefetchUntil: [URL: ContinuousClock.Instant] = [:]
     private var prefetchAnchor: URL?
     private var initialPrewarmDone = false
     private var port: UInt16 = 0
@@ -1099,6 +1100,7 @@ final class MediaSessionRelay: @unchecked Sendable {
                 self.manifestRace = nil
             }
             self.manifestRaceKeys.removeAll()
+            self.skippedPrefetchUntil.removeAll()
             for entry in self.prefetchByURL.values {
                 entry.transfer.hedgeWork?.cancel()
                 entry.transfer.hedgeWork = nil
@@ -1776,6 +1778,11 @@ final class MediaSessionRelay: @unchecked Sendable {
                 self.schedulePrefetch(after: targetURL, keepCurrent: true)
                 return
             }
+            if self.shouldSkipPrefetch(for: targetURL) {
+                PlaybackDiag.log("SEEK_PREWARM seq=\(sequence) q=\(qTag) seg=\(targetIndex) hit=skipped")
+                self.schedulePrefetch(after: targetURL, keepCurrent: true)
+                return
+            }
             PlaybackDiag.log("SEEK_PREWARM seq=\(sequence) q=\(qTag) seg=\(targetIndex) hit=miss")
             self.startSinglePrefetch(
                 for: targetURL,
@@ -1885,6 +1892,17 @@ final class MediaSessionRelay: @unchecked Sendable {
         }
     }
 
+    private func shouldSkipPrefetch(for url: URL) -> Bool {
+        guard let until = skippedPrefetchUntil[url] else { return false }
+        if ContinuousClock.now < until { return true }
+        skippedPrefetchUntil.removeValue(forKey: url)
+        return false
+    }
+
+    private func markPrefetchSkipped(_ url: URL, seconds: Int) {
+        skippedPrefetchUntil[url] = ContinuousClock.now.advanced(by: .seconds(seconds))
+    }
+
     private func schedulePrefetch(after current: URL, keepCurrent: Bool = false) {
         guard running,
               let location = segmentIndex[current],
@@ -1904,7 +1922,9 @@ final class MediaSessionRelay: @unchecked Sendable {
         var uncachedTargets: [URL] = []
         for idx in start..<scanEnd {
             let candidate = list[idx]
-            if cachedSegments[candidate] != nil || VideoDiskCache.shared.containsSegment(for: candidate) {
+            if cachedSegments[candidate] != nil ||
+                VideoDiskCache.shared.containsSegment(for: candidate) ||
+                shouldSkipPrefetch(for: candidate) {
                 continue
             }
             uncachedTargets.append(candidate)
@@ -1980,6 +2000,7 @@ final class MediaSessionRelay: @unchecked Sendable {
             prefetch.response = http
             guard (200..<300).contains(http.statusCode) else {
                 prefetch.aborted = true
+                markPrefetchSkipped(prefetch.remote, seconds: 30)
                 if http.statusCode == 401 || http.statusCode == 403 {
                     VideoDiskCache.shared.removeManifest(for: source.url)
                 }
@@ -2069,6 +2090,7 @@ final class MediaSessionRelay: @unchecked Sendable {
             } else {
                 prefetch.cacheable = false
                 prefetch.data.removeAll(keepingCapacity: false)
+                markPrefetchSkipped(prefetch.remote, seconds: 120)
                 if prefetch.streamedWaiters.isEmpty {
                     prefetch.aborted = true
                     dataTask.cancel()
@@ -2259,6 +2281,11 @@ final class MediaSessionRelay: @unchecked Sendable {
                     schedulePrefetch(after: anchor)
                 }
             } else {
+                if !prefetch.aborted,
+                   let e = error as NSError?,
+                   !(e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled) {
+                    markPrefetchSkipped(prefetch.remote, seconds: 30)
+                }
                 if !waiters.isEmpty || !streamed.isEmpty {
                     if let e = error as NSError?, !(e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled) {
                         lastFailure = (Date(), Failure(reason: "\(e.domain) \(e.code)"))

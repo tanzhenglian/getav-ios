@@ -811,7 +811,12 @@
         for (const t of d.querySelectorAll("track[src]")) {
           addSub(t.getAttribute("src"), t.getAttribute("label") || "", t.getAttribute("srclang") || "");
         }
-        const allScriptText = scripts.map(s => s.textContent || "").join("\n");
+        const allScriptText = scripts
+          .map(s => s.textContent || "")
+          .join("\n")
+          .replace(/\\\//g, "/")
+          .replace(/\\u0026/gi, "&")
+          .replace(/\\u002f/gi, "/");
         const vttMatches = allScriptText.match(/https?:\/\/[^"'\\\s]+\.vtt(?:\?[^"'\\\s]*)?/gi) || [];
         for (const raw of vttMatches) addSub(raw, "", "");
         const subtitles = [...subByUrl.values()].sort((a, b) => subPriority(b) - subPriority(a)).slice(0, 8);

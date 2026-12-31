@@ -134,7 +134,7 @@ enum WebVTTParser {
 
 @MainActor
 final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHTTPCookieStoreObserver {
-    enum Mode: Equatable { case loading, native, webPlayer, error(String) }
+    enum Mode: Equatable { case loading, native, error(String) }
     @Published private(set) var mode: Mode = .loading
     @Published private(set) var status = "正在读取片源"
     struct Timeline: Equatable {
@@ -182,6 +182,7 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
     private var timeout: Task<Void, Never>?
     private var relay: MediaSessionRelay?
     private var offlineServer: OfflineMediaServer?
+    private var activeOfflineRecord: OfflineMovieRecord?
     private var source: FilmSource?
 
     var downloadableVariants: [VideoQualityOption] {
@@ -255,7 +256,7 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
 
     override func configureWebView(_ webView: WKWebView) {
         webView.frame.size = CGSize(width: 390, height: 700)
-        installMediaScripts(allowAudio: mode == .webPlayer, on: webView)
+        installMediaScripts(on: webView)
         if active && !filmFrameHandlerInstalled {
             filmFrameHandlerInstalled = true
             webView.configuration.userContentController.add(WeakScriptMessageHandler(self), contentWorld: .defaultClient, name: "filmFrame")
@@ -339,6 +340,12 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         guard !active else { return }
         PlaybackDiag.reset("OFFLINE entry=\(entry.lastPathComponent) q=\(record.qualityLabel) resume=\(Int(seconds))")
         preparePlaybackSession(at: seconds, rate: rate, volume: volume)
+        loadOfflineRecord(record, at: seconds)
+    }
+
+    private func loadOfflineRecord(_ record: OfflineMovieRecord, at seconds: Double) {
+        activeOfflineRecord = record
+        mode = .loading
         status = "正在载入离线影片"
         let current = generation
         let dir = OfflineDownloadManager.shared.movieDirectory(for: record)
@@ -372,7 +379,7 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
                 self.install(AVURLAsset(url: localURL), resumeAt: self.resumeTime)
             } catch {
                 guard let self, self.active, !Task.isCancelled, self.generation == current else { return }
-                self.showError("离线影片读取失败，请尝试重新缓存。")
+                self.showError("离线影片读取失败，请尝试重新载入或重新缓存。", preserveOffline: true)
             }
         }
     }
@@ -385,21 +392,11 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         showError(message)
     }
 
-    private func installMediaScripts(allowAudio: Bool, on targetWebView: WKWebView? = nil) {
+    private func installMediaScripts(on targetWebView: WKWebView? = nil) {
         guard ownsWebView else { return }
         guard let target = targetWebView ?? (hasWebView ? webView : nil) else { return }
         let controller = target.configuration.userContentController
         controller.removeAllUserScripts()
-        if allowAudio {
-            let allowScript = WKUserScript(
-                source: "window.__getavAllowAudio = true;",
-                injectionTime: .atDocumentStart,
-                forMainFrameOnly: false,
-                in: .defaultClient
-            )
-            controller.addUserScript(allowScript)
-            return
-        }
         let scripts: [(String, WKContentWorld)] = [("PlaylistObserver", .page), ("FilmMedia", .defaultClient)]
         for (name, world) in scripts {
             guard let url = Bundle.main.url(forResource: name, withExtension: "js"),
@@ -407,25 +404,6 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
             let script = WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: world)
             controller.addUserScript(script)
         }
-    }
-
-    /// 切换为内嵌站点网页播放器（可使用 GetAV 原生精校字幕、有码/无码线路切换等）。
-    func switchToWebPlayer() {
-        guard active else { return }
-        reset()
-        mode = .webPlayer
-        status = "网页播放器"
-        let targetWebView = webView
-        installMediaScripts(allowAudio: true, on: targetWebView)
-        targetWebView.configuration.userContentController.removeAllContentRuleLists()
-        targetWebView.setAllMediaPlaybackSuspended(false, completionHandler: nil)
-        load(URLRequest(url: entry, cachePolicy: .useProtocolCachePolicy))
-    }
-
-    /// 从网页播放器切回原生 AVPlayer 模式。
-    func switchToNativePlayer() {
-        guard active else { return }
-        reloadFilm()
     }
 
     /// 切换播放线路（如无码 / 原版 / 4K 原版 / 中字），保留当前进度与清晰度偏好无缝续播。
@@ -518,7 +496,7 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
     }
 
     private static func fetchSubtitles(track: SubtitleTrack, source: FilmSource) async -> [SubtitleCue] {
-        var req = source.request(track.url, method: "GET", range: nil)
+        var req = source.request(track.url, method: "GET", range: nil, allowGzip: true, cookies: source.cookies)
         req.timeoutInterval = 15
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
@@ -529,10 +507,17 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         defer { session.invalidateAndCancel() }
         do {
             let (data, response) = try await session.data(for: req)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return [] }
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            guard (200..<300).contains(code) else {
+                PlaybackDiag.log("SUB_FAIL status=\(code) url=\(track.url.lastPathComponent)")
+                return []
+            }
             let text = String(decoding: data, as: UTF8.self)
-            return WebVTTParser.parse(text)
+            let cues = WebVTTParser.parse(text)
+            PlaybackDiag.log("SUB_OK status=\(code) bytes=\(data.count) cues=\(cues.count) url=\(track.url.lastPathComponent)")
+            return cues
         } catch {
+            PlaybackDiag.log("SUB_ERR err=\(error.localizedDescription) url=\(track.url.lastPathComponent)")
             return []
         }
     }
@@ -563,7 +548,7 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         timeout = Task { [weak self] in
             try? await Task.sleep(for: .seconds(45))
             guard let self, !Task.isCancelled, self.generation == current, self.source == nil, self.mode == .loading else { return }
-            self.showError("站点未及时返回片源，可切换网页播放器或稍后重试。")
+            self.showError("站点未及时返回片源，请稍后重试。")
         }
     }
 
@@ -582,35 +567,11 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         return nil
     }
 
-    private func allowWebAudioInClientWorld() {
-        let script = """
-            window.__getavAllowAudio = true;
-            window.missavFilm?.setAllowAudio?.(true);
-            document.querySelectorAll('video,audio').forEach(function(e){e.muted=false;});
-        """
-        let knownFrames = Array(frames.values)
-        Task { [weak self] in
-            guard let self, self.mode == .webPlayer else { return }
-            _ = try? await self.evaluate(script)
-            for frame in knownFrames {
-                _ = try? await self.webView.evaluateJavaScript(script, in: frame, contentWorld: .defaultClient)
-            }
-        }
-    }
-
     override func committed() {
-        if mode == .webPlayer {
-            allowWebAudioInClientWorld()
-        } else {
-            loaded()
-        }
+        loaded()
     }
 
     override func loaded() {
-        if mode == .webPlayer {
-            allowWebAudioInClientWorld()
-            return
-        }
         guard active, mode == .loading, source == nil, resolving == nil else { return }
         let current = generation
         let started = ContinuousClock.now
@@ -647,7 +608,7 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
                     return
                 case "protected":
                     self.needsSiteConfirmation = false
-                    self.showError("此片源受内容保护，建议切换网页播放器观看。")
+                    self.showError("此片源受内容保护，暂无法播放。")
                     return
                 case "prime":
                     await self.webView.setAllMediaPlaybackSuspended(false)
@@ -673,7 +634,7 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
                 try? await Task.sleep(for: .milliseconds(delayMs))
             }
             guard let self, !Task.isCancelled, self.active, self.generation == current, self.mode == .loading else { return }
-            self.showError("暂未解析到直连视频流，可点下方切换网页播放器直接观看。")
+            self.showError("暂未解析到直连视频流，请重新载入或稍后重试。")
         }
     }
 
@@ -696,11 +657,11 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
             ?? options.first(where: { $0.url == source.url })
             ?? options.first
         selectedQuality = defaultChoice
-        PlaybackDiag.log("ACTIVATE line=\(selectedSourceLine?.label ?? "-") q=\(defaultChoice?.label ?? "-") abr=\(source.syntheticMasterPlaylist != nil) variants=\(fixedVariants.count) lines=\(lines.count)")
+        PlaybackDiag.log("ACTIVATE line=\(selectedSourceLine?.label ?? "-") q=\(defaultChoice?.label ?? "-") abr=\(source.syntheticMasterPlaylist != nil) variants=\(fixedVariants.count) lines=\(lines.count) subs=\(tracks.count)")
+        self.source = source
         if excerptLength == nil, let firstTrack = tracks.first {
             selectSubtitleTrack(firstTrack)
         }
-        self.source = source
 
         let needsRelay = renewals > 0 || isExternalOutputActive ||
             source.syntheticMasterPlaylist != nil ||
@@ -753,6 +714,9 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
                 origins.insert(FilmSource.origin(variant.url))
                 playlists.insert(variant.url)
             }
+        }
+        for sub in ssr.subtitles where isSafeHTTPS(sub.url) {
+            origins.insert(FilmSource.origin(sub.url))
         }
         let displayOptions = Self.buildQualityOptions(from: fixedVariants, fallbackURL: primaryURL)
         let syntheticMaster = Self.buildSyntheticMasterPlaylist(for: fixedVariants)
@@ -914,6 +878,21 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
                 playlists.insert(variant.url)
             }
         }
+        let rawSubs = value["subtitles"] as? [[String: Any]] ?? []
+        let tracks: [SubtitleTrack] = rawSubs.compactMap { item in
+            guard let rawURL = item["url"] as? String,
+                  let subURL = URL(string: rawURL),
+                  subURL.scheme?.lowercased() == "https",
+                  subURL.user == nil,
+                  subURL.password == nil,
+                  let subHost = subURL.host, !subHost.isEmpty else { return nil }
+            let label = (item["label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "字幕"
+            let lang = (item["lang"] as? String) ?? "zh"
+            return SubtitleTrack(url: subURL, label: label, lang: lang)
+        }
+        for track in tracks {
+            origins.insert(FilmSource.origin(track.url))
+        }
         // 多清晰度时默认提供「自动（自适应）」+ 各手动固定清晰度，并生成合成多码率 Master Playlist
         let displayOptions = Self.buildQualityOptions(from: fixedVariants, fallbackURL: primaryURL)
         let syntheticMaster = Self.buildSyntheticMasterPlaylist(for: fixedVariants)
@@ -930,18 +909,6 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
             syntheticMasterPlaylist: syntheticMaster
         )
         guard result.permits(primaryURL) else { return nil }
-        let rawSubs = value["subtitles"] as? [[String: Any]] ?? []
-        let tracks: [SubtitleTrack] = rawSubs.compactMap { item in
-            guard let rawURL = item["url"] as? String,
-                  let subURL = URL(string: rawURL),
-                  subURL.scheme?.lowercased() == "https",
-                  subURL.user == nil,
-                  subURL.password == nil,
-                  let subHost = subURL.host, !subHost.isEmpty else { return nil }
-            let label = (item["label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "字幕"
-            let lang = (item["lang"] as? String) ?? "zh"
-            return SubtitleTrack(url: subURL, label: label, lang: lang)
-        }
         return (result, tracks, displayOptions, fixedVariants, parsedLines)
     }
 
@@ -1347,12 +1314,17 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         refreshedAfterDenial = false
         needsSiteConfirmation = false
         lastFailure = nil
+        if let record = activeOfflineRecord {
+            reset(preserveOffline: true)
+            loadOfflineRecord(record, at: resumeTime)
+            return
+        }
         reloadSource()
     }
 
     private func reloadSource() {
         reset()
-        installMediaScripts(allowAudio: false)
+        installMediaScripts()
         mode = .loading
         load(URLRequest(url: entry, cachePolicy: .reloadIgnoringLocalCacheData))
     }
@@ -1383,11 +1355,18 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
     }
 
     private func recover(_ item: AVPlayerItem, error: NSError? = nil, detail: String? = nil) {
-        guard active, mode != .webPlayer, player.currentItem === item, let source else { return }
+        guard active, player.currentItem === item else { return }
         let now = item.currentTime().seconds
         resumeTime = pendingSeek ?? (now.isFinite && now > 0 ? now : resumeTime)
         let cause = error ?? (item.error as NSError?)
         let log = item.errorLog()?.events.last
+        if offlineServer != nil {
+            lastFailure = cause.map { "\($0.domain) \($0.code)" }
+                ?? log.map { "\($0.errorDomain) \($0.errorStatusCode)" } ?? detail ?? lastFailure
+            showError("离线影片播放异常，请尝试重新载入或重新缓存。", preserveOffline: true)
+            return
+        }
+        guard let source else { return }
         let upstream = relay?.recentFailure
         let httpStatus = upstream?.httpStatus ?? log?.errorStatusCode
         lastFailure = upstream?.reason ?? cause.map { "\($0.domain) \($0.code)" }
@@ -1396,7 +1375,7 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
             needsSiteConfirmation = true
             if upstream == nil, let httpStatus { lastFailure = "媒体请求返回 HTTP \(httpStatus)" }
             if refreshedAfterDenial {
-                showError("站点刷新后仍拒绝媒体请求。可前往影片页确认访问权限，或切换网页播放器。")
+                showError("站点刷新后仍拒绝媒体请求，请前往影片页确认访问权限。")
             } else {
                 refreshedAfterDenial = true
                 renewals += 1
@@ -1413,7 +1392,7 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
             renewals += 1
             reloadSource()
         } else {
-            showError("刷新片源后仍无法继续播放，可切换网页播放器或稍后重试。")
+            showError("刷新片源后仍无法继续播放，请稍后重试。")
         }
     }
 
@@ -1423,7 +1402,7 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
     }
 
     private func ensureLANRelayForExternalPlayback() {
-        guard active, mode != .webPlayer, isExternalOutputActive else { return }
+        guard active, isExternalOutputActive else { return }
         let current = player.currentTime().seconds
         if current.isFinite && current > 0 { resumeTime = current }
         if let offlineServer {
@@ -1472,7 +1451,7 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
                 if fallbackDirectOnError {
                     self.installDirect(source, resumeAt: self.resumeTime, seamless: seamless)
                 } else if !seamless {
-                    self.showError("无法建立媒体会话，可切换网页播放器或重新载入。")
+                    self.showError("无法建立媒体会话，请重新载入。")
                 }
             }
         }
@@ -1492,8 +1471,6 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         guard active else { return }
         if mode == .loading && source == nil {
             showError(description)
-        } else if mode == .webPlayer {
-            showError("网页播放器加载失败：\(description)")
         }
     }
 
@@ -1534,7 +1511,7 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         player.replaceCurrentItem(with: nil)
     }
 
-    private func reset() {
+    private func reset(preserveOffline: Bool = false) {
         generation += 1
         cookieSync?.cancel()
         subtitleTask?.cancel()
@@ -1556,15 +1533,18 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         relay = nil
         offlineServer?.stop()
         offlineServer = nil
+        if !preserveOffline {
+            activeOfflineRecord = nil
+        }
         usingLANRelay = false
         source = nil
         frames.removeAll()
     }
 
-    private func showError(_ message: String) {
+    private func showError(_ message: String, preserveOffline: Bool = false) {
         let position = hasPlayed ? "上次进度 \(PlayerPreferences.clock(resumeTime))。" : ""
         let detail = lastFailure.map { "（\($0)）" } ?? ""
-        reset()
+        reset(preserveOffline: preserveOffline)
         mode = .error(position + message + detail)
     }
 

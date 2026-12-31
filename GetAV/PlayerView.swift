@@ -16,7 +16,7 @@ struct AirPlayPicker: UIViewRepresentable {
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
 
-/// 精简画面内播放区（原生 AVPlayer + 内嵌网页播放器双模）：单击显隐控栏、双击左右 ±10 秒、长按 2x 倍速、WebVTT 字幕叠加、AirPlay 投屏与横屏全屏。
+/// 精简画面内原生播放区：单击显隐控栏、双击左右 ±10 秒、长按 2x 倍速、WebVTT 字幕叠加、AirPlay 投屏与横屏全屏。
 struct InlinePlayerStage: View {
     let film: Film
     @ObservedObject var session: Playback
@@ -54,163 +54,125 @@ struct InlinePlayerStage: View {
 
     var body: some View {
         ZStack {
-            if session.mode == .webPlayer {
-                SiteView(webView: session.webView)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                VStack {
-                    HStack(spacing: 10) {
-                        Button(action: onBack) {
-                            Image(systemName: "chevron.left")
-                                .font(.headline.weight(.semibold))
-                                .frame(width: 34, height: 34)
-                                .background(.black.opacity(0.52), in: .circle)
-                                .contentShape(.circle)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("返回")
-
-                        Spacer()
-
-                        Button {
-                            session.switchToNativePlayer()
-                        } label: {
-                            Label("切回原生播放器", systemImage: "play.circle")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(.black.opacity(0.58), in: .capsule)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 8)
-                    Spacer()
+            if session.mode == .native {
+                if session.externalPlaybackActive {
+                    externalPlaybackView
                 }
             } else {
-                if session.mode == .native {
-                    if session.externalPlaybackActive {
-                        externalPlaybackView
+                Cover(film: film, bucket: .hero)
+                    .overlay(Color.black.opacity(0.55))
+            }
+
+            if session.mode == .native {
+                gestureLayer
+            }
+
+            if session.mode == .native, !session.externalPlaybackActive, let subtitle = session.activeSubtitleText {
+                VStack {
+                    Spacer(minLength: 0)
+                    Text(subtitle)
+                        .font(isFullscreen ? .system(size: 18, weight: .medium) : .footnote.weight(.medium))
+                        .lineSpacing(2)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, isFullscreen ? 12 : 8)
+                        .padding(.vertical, isFullscreen ? 5 : 4)
+                        .background(.black.opacity(0.68), in: .rect(cornerRadius: 6))
+                        .padding(.horizontal, subtitleHorizontalPadding)
+                        .padding(.bottom, subtitleBottomPadding)
+                }
+                .animation(.easeInOut(duration: 0.2), value: showOverlay)
+                .allowsHitTesting(false)
+            }
+
+            if let feedback = skipFeedback {
+                HStack {
+                    if feedback.delta > 0 { Spacer() }
+                    Label(feedback.delta < 0 ? "后退 10 秒" : "快进 10 秒",
+                          systemImage: feedback.delta < 0 ? "gobackward.10" : "goforward.10")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(.black.opacity(0.68), in: .capsule)
+                        .padding(.horizontal, 24)
+                    if feedback.delta < 0 { Spacer() }
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+
+            if boostingSpeed {
+                VStack {
+                    Label("2.0×", systemImage: "forward.fill")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.black.opacity(0.72), in: .capsule)
+                        .padding(.top, 12)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+
+            switch session.mode {
+            case .loading:
+                VStack(spacing: 10) {
+                    ProgressView()
+                        .tint(.white)
+                    Text(session.status)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.88))
+                }
+                .allowsHitTesting(false)
+            case .error(let message):
+                VStack(spacing: 10) {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(.white.opacity(0.9))
+                        .multilineTextAlignment(.center)
+                    HStack(spacing: 10) {
+                        if session.needsSiteConfirmation {
+                            Button("前往站点确认", action: onConfirmSite)
+                                .buttonStyle(.glassProminent)
+                        }
+                        Button("重新载入", action: session.reloadFilm)
+                            .buttonStyle(.glass)
                     }
-                } else {
-                    Cover(film: film, bucket: .hero)
-                        .overlay(Color.black.opacity(0.55))
+                    .controlSize(.small)
                 }
-
-                if session.mode == .native {
-                    gestureLayer
-                }
-
-                if session.mode == .native, !session.externalPlaybackActive, let subtitle = session.activeSubtitleText {
-                    VStack {
-                        Spacer(minLength: 0)
-                        Text(subtitle)
-                            .font(isFullscreen ? .system(size: 18, weight: .medium) : .footnote.weight(.medium))
-                            .lineSpacing(2)
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, isFullscreen ? 12 : 8)
-                            .padding(.vertical, isFullscreen ? 5 : 4)
-                            .background(.black.opacity(0.68), in: .rect(cornerRadius: 6))
-                            .padding(.horizontal, subtitleHorizontalPadding)
-                            .padding(.bottom, subtitleBottomPadding)
-                    }
-                    .animation(.easeInOut(duration: 0.2), value: showOverlay)
-                    .allowsHitTesting(false)
-                }
-
-                if let feedback = skipFeedback {
-                    HStack {
-                        if feedback.delta > 0 { Spacer() }
-                        Label(feedback.delta < 0 ? "后退 10 秒" : "快进 10 秒",
-                              systemImage: feedback.delta < 0 ? "gobackward.10" : "goforward.10")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(.black.opacity(0.68), in: .capsule)
-                            .padding(.horizontal, 24)
-                        if feedback.delta < 0 { Spacer() }
-                    }
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-                }
-
-                if boostingSpeed {
-                    VStack {
-                        Label("2.0×", systemImage: "forward.fill")
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.black.opacity(0.72), in: .capsule)
-                            .padding(.top, 12)
-                        Spacer()
-                    }
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-                }
-
-                switch session.mode {
-                case .loading:
-                    VStack(spacing: 10) {
+                .padding(.horizontal, 20)
+            case .native:
+                if session.buffering && !showOverlay {
+                    VStack(spacing: 8) {
                         ProgressView()
                             .tint(.white)
-                        Text(session.status)
+                        Text("正在缓冲")
                             .font(.caption)
-                            .foregroundStyle(.white.opacity(0.88))
-                    }
-                    .allowsHitTesting(false)
-                case .error(let message):
-                    VStack(spacing: 10) {
-                        Text(message)
-                            .font(.footnote)
                             .foregroundStyle(.white.opacity(0.9))
-                            .multilineTextAlignment(.center)
-                        HStack(spacing: 10) {
-                            if session.needsSiteConfirmation {
-                                Button("前往站点确认", action: onConfirmSite)
-                                    .buttonStyle(.glassProminent)
-                            }
-                            Button("网页播放器", action: session.switchToWebPlayer)
-                                .buttonStyle(.glassProminent)
-                            Button("重新载入", action: session.reloadFilm)
-                                .buttonStyle(.glass)
-                        }
-                        .controlSize(.small)
                     }
-                    .padding(.horizontal, 20)
-                case .native:
-                    if session.buffering && !showOverlay {
-                        VStack(spacing: 8) {
-                            ProgressView()
-                                .tint(.white)
-                            Text("正在缓冲")
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.9))
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                        .background(.black.opacity(0.55), in: .rect(cornerRadius: 12))
-                        .allowsHitTesting(false)
-                    }
-                case .webPlayer:
-                    EmptyView()
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .background(.black.opacity(0.55), in: .rect(cornerRadius: 12))
+                    .allowsHitTesting(false)
                 }
+            }
 
-                if showOverlay {
-                    overlayControls
-                        .transition(.opacity)
-                } else if !isFullscreen && session.mode == .native {
-                    collapsedProgressBar
-                }
+            if showOverlay {
+                overlayControls
+                    .transition(.opacity)
+            } else if !isFullscreen && session.mode == .native {
+                collapsedProgressBar
             }
         }
         .background {
             ZStack {
                 Color.black
                 // 保持 AVPlayerLayer 在非全屏态全程常驻挂载，防止 AirPlay 握手中断；全屏态由自定义全屏宿主独占渲染层并铺满整屏。
-                if session.mode != .webPlayer && (isFullscreen || !immersive) {
+                if isFullscreen || !immersive {
                     VideoLayer(player: session.player)
                 }
             }
@@ -369,7 +331,6 @@ struct InlinePlayerStage: View {
 
                 Button("跳至指定时间", systemImage: "clock", action: onShowJump)
                     .disabled(!canSeek)
-                Button("切换网页播放器", systemImage: "globe", action: session.switchToWebPlayer)
                 Button("重新载入影片", systemImage: "arrow.clockwise", action: session.reloadFilm)
             } label: {
                 Image(systemName: "gearshape")
