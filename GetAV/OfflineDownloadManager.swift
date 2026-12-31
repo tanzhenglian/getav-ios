@@ -52,6 +52,8 @@ private struct OfflineDownloadPlan: Codable, Sendable {
     let subtitleURL: URL?
     let subtitleLabel: String?
     let segmentURLs: [URL]
+    var segmentSizes: [Int: Int64]?
+    var assetSizes: [String: Int64]?
 
     var resolvedKeyAssets: [OfflineLocalAsset] {
         if let keyAssets { return keyAssets }
@@ -278,19 +280,55 @@ final class OfflineDownloadManager: ObservableObject {
     nonisolated static let lowStorageMessage = "设备剩余空间不足 1 GB，已暂停离线缓存"
     nonisolated static let lowStorageNotice = "设备剩余空间不足 1 GB，请清理部分存储空间后再离线缓存。"
 
+    typealias DataFetcher = @Sendable (URL, FilmSource, Bool, Int) async throws -> (data: Data, finalURL: URL)
+    typealias SubtitleFetcher = @Sendable (URL, FilmSource) async throws -> Data
+    typealias DiskManifestReader = @Sendable (URL) -> String?
+    typealias DiskSegmentReader = @Sendable (URL) async -> Data?
+    typealias CookieLoader = @Sendable (Set<String>) async -> [HTTPCookie]
+    typealias CapacityProvider = @Sendable (URL) -> Int64?
+
     @Published private(set) var records: [OfflineMovieRecord] = []
 
     private let rootDirectory: URL
     private let indexURL: URL
-    private var activeTasks: [String: Task<Void, Never>] = [:]
+    private let readDiskManifest: DiskManifestReader
+    private let readDiskSegment: DiskSegmentReader
+    private let dataFetcher: DataFetcher
+    private let subtitleFetcher: SubtitleFetcher
+    private let cookieLoader: CookieLoader
+    private let capacityProvider: CapacityProvider
+    private var activeTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+    private var lastTasks: [String: Task<Void, Never>] = [:]
     private var preloadedSubtitles: [String: Data] = [:]
     private let uriPattern = try! NSRegularExpression(pattern: #"(?<![A-Z0-9-])URI="([^"]+)""#)
 
-    private init() {
+    convenience private init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? URL.cachesDirectory
-        rootDirectory = docs.appending(path: "GetAVOffline", directoryHint: .isDirectory)
-        indexURL = rootDirectory.appending(path: "index.json", directoryHint: .notDirectory)
+        self.init(rootDirectory: docs.appending(path: "GetAVOffline", directoryHint: .isDirectory))
+    }
+
+    init(
+        rootDirectory: URL,
+        readDiskManifest: @escaping DiskManifestReader = { VideoDiskCache.shared.readManifest(for: $0) },
+        readDiskSegment: @escaping DiskSegmentReader = { await OfflineDownloadManager.readDiskCache(for: $0) },
+        dataFetcher: @escaping DataFetcher = { try await OfflineDownloadManager.fetchData(url: $0, source: $1, allowGzip: $2, maxAttempts: $3) },
+        subtitleFetcher: @escaping SubtitleFetcher = { try await OfflineDownloadManager.fetchSubtitleData(url: $0, source: $1) },
+        cookieLoader: @escaping CookieLoader = { origins in
+            let allCookies = await MainActor.run { WKWebsiteDataStore.default().httpCookieStore }
+            let list = await allCookies.allCookies()
+            return FilmSource.sessionCookies(list, for: origins)
+        },
+        capacityProvider: @escaping CapacityProvider = { OfflineDownloadManager.defaultAvailableCapacity(at: $0) }
+    ) {
+        self.rootDirectory = rootDirectory
+        self.indexURL = rootDirectory.appending(path: "index.json", directoryHint: .notDirectory)
+        self.readDiskManifest = readDiskManifest
+        self.readDiskSegment = readDiskSegment
+        self.dataFetcher = dataFetcher
+        self.subtitleFetcher = subtitleFetcher
+        self.cookieLoader = cookieLoader
+        self.capacityProvider = capacityProvider
         ensureRootDirectory()
         loadIndex()
     }
@@ -347,17 +385,29 @@ final class OfflineDownloadManager: ObservableObject {
         records.first { $0.id == filmKey }
     }
 
+    nonisolated static func isValidLocalManifest(at folderURL: URL) -> Bool {
+        let m3u8 = folderURL.appending(path: "index.m3u8", directoryHint: .notDirectory)
+        guard let data = try? Data(contentsOf: m3u8), !data.isEmpty else { return false }
+        let text = String(decoding: data, as: UTF8.self)
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.hasPrefix("#EXTM3U") else { return false }
+        return text.split(whereSeparator: \.isNewline).contains { raw in
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            return !line.isEmpty && !line.hasPrefix("#")
+        }
+    }
+
     func completedRecord(for filmKey: String) -> OfflineMovieRecord? {
         guard let rec = record(forKey: filmKey), rec.status == .completed else { return nil }
-        let m3u8 = movieDirectory(for: rec).appending(path: "index.m3u8", directoryHint: .notDirectory)
-        guard FileManager.default.fileExists(atPath: m3u8.path) else { return nil }
+        guard Self.isValidLocalManifest(at: movieDirectory(for: rec)) else { return nil }
         return rec
     }
 
     func localSubtitleText(for record: OfflineMovieRecord) -> String? {
         guard record.hasSubtitle else { return nil }
         let vttURL = movieDirectory(for: record).appending(path: "subtitle.vtt", directoryHint: .notDirectory)
-        guard let data = try? Data(contentsOf: vttURL) else { return nil }
+        guard let data = try? Data(contentsOf: vttURL), Self.isValidWebVTT(data) else { return nil }
         return String(decoding: data, as: UTF8.self)
     }
 
@@ -371,20 +421,27 @@ final class OfflineDownloadManager: ObservableObject {
 
     func hasEnoughFreeStorage(extraBytes: Int64 = 0) -> Bool {
         ensureRootDirectory()
-        return Self.hasEnoughFreeStorage(at: rootDirectory, extraBytes: extraBytes)
+        return Self.hasEnoughFreeStorage(at: rootDirectory, extraBytes: extraBytes, capacityProvider: capacityProvider)
     }
 
-    nonisolated static func hasEnoughFreeStorage(at directory: URL, extraBytes: Int64 = 0) -> Bool {
+    nonisolated static func defaultAvailableCapacity(at directory: URL) -> Int64? {
         let keys: Set<URLResourceKey> = [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
-        guard let values = try? directory.resourceValues(forKeys: keys) else { return true }
-        let available: Int64
-        if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
-            available = important
-        } else if let regular = values.volumeAvailableCapacity, regular > 0 {
-            available = Int64(regular)
-        } else {
-            return true
+        guard let values = try? directory.resourceValues(forKeys: keys) else { return nil }
+        if let important = values.volumeAvailableCapacityForImportantUsage {
+            return important
         }
+        if let regular = values.volumeAvailableCapacity {
+            return Int64(regular)
+        }
+        return nil
+    }
+
+    nonisolated static func hasEnoughFreeStorage(
+        at directory: URL,
+        extraBytes: Int64 = 0,
+        capacityProvider: CapacityProvider = { OfflineDownloadManager.defaultAvailableCapacity(at: $0) }
+    ) -> Bool {
+        guard let available = capacityProvider(directory) else { return true }
         return available - extraBytes >= minFreeStorageBytes
     }
 
@@ -450,6 +507,18 @@ final class OfflineDownloadManager: ObservableObject {
         }
     }
 
+    private func isCurrentTask(_ filmKey: String, token: UUID) -> Bool {
+        activeTasks[filmKey]?.token == token
+    }
+
+    private func writePlan(_ plan: OfflineDownloadPlan, to folderURL: URL) throws {
+        let data = try JSONEncoder().encode(plan)
+        try data.write(
+            to: folderURL.appending(path: "manifest_source.json", directoryHint: .notDirectory),
+            options: .atomic
+        )
+    }
+
     func startDownload(
         film: Film,
         variant: VideoQualityOption,
@@ -458,8 +527,9 @@ final class OfflineDownloadManager: ObservableObject {
         preloadedSubtitleText: String? = nil
     ) {
         let key = film.libraryKey
-        activeTasks[key]?.cancel()
-        activeTasks[key] = nil
+        let previousTask = activeTasks.removeValue(forKey: key)?.task ?? lastTasks[key]
+        previousTask?.cancel()
+
         if let rawVTT = preloadedSubtitleText, let data = rawVTT.data(using: .utf8), Self.isValidWebVTT(data) {
             preloadedSubtitles[key] = data
         } else {
@@ -468,14 +538,31 @@ final class OfflineDownloadManager: ObservableObject {
 
         let folder = Self.folderName(for: key)
         let dir = rootDirectory.appending(path: folder, directoryHint: .isDirectory)
-        // 如果之前下过不同清晰度，先清空旧分片避免混档
-        if let existing = record(forKey: key), existing.qualityHeight != variant.height || existing.qualityLabel != variant.label {
-            try? FileManager.default.removeItem(at: dir)
+        let qualityChanged: Bool
+        if let existing = record(forKey: key) {
+            qualityChanged = existing.qualityHeight != variant.height || existing.qualityLabel != variant.shortLabel
+        } else {
+            qualityChanged = false
         }
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let bootstrapPlan = OfflineDownloadPlan(
+            pageURL: source.page,
+            userAgent: source.userAgent,
+            referrerPolicy: source.referrerPolicy,
+            cors: source.cors,
+            playlistURL: variant.url,
+            keyURL: nil,
+            keyAssets: [],
+            mapAssets: [],
+            subtitleURL: subtitle?.url,
+            subtitleLabel: subtitle?.label,
+            segmentURLs: [],
+            segmentSizes: [:],
+            assetSizes: [:]
+        )
 
         let now = Date()
-        let record = OfflineMovieRecord(
+        var record = OfflineMovieRecord(
             folderName: folder,
             film: film,
             qualityLabel: variant.shortLabel,
@@ -490,25 +577,69 @@ final class OfflineDownloadManager: ObservableObject {
             createdAt: record(forKey: key)?.createdAt ?? now,
             updatedAt: now
         )
+
+        // 先落盘初始断点计划，确保在清单返回前暂停/中断/低空间时也能从头续传
+        if previousTask == nil {
+            do {
+                if qualityChanged {
+                    try? FileManager.default.removeItem(at: dir)
+                }
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try writePlan(bootstrapPlan, to: dir)
+            } catch {
+                record.status = .failed
+                record.errorMessage = "无法保存断点信息，请检查存储空间后重试"
+                upsert(record)
+                saveIndex()
+                return
+            }
+        }
+
         upsert(record)
         saveIndex()
 
+        let token = UUID()
         let task = Task<Void, Never> { [weak self] in
-            guard let self else { return }
+            if let previousTask {
+                await previousTask.value
+            }
+            guard let self, !Task.isCancelled, self.isCurrentTask(key, token: token) else { return }
+            if previousTask != nil {
+                do {
+                    if qualityChanged {
+                        try? FileManager.default.removeItem(at: dir)
+                    }
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try self.writePlan(bootstrapPlan, to: dir)
+                } catch {
+                    if self.isCurrentTask(key, token: token) {
+                        self.activeTasks.removeValue(forKey: key)
+                        self.mutateRecord(key) { rec in
+                            rec.status = .failed
+                            rec.errorMessage = "无法保存断点信息，请检查存储空间后重试"
+                            rec.updatedAt = Date()
+                        }
+                        self.saveIndex()
+                    }
+                    return
+                }
+            }
             await self.runFreshDownload(
                 filmKey: key,
+                token: token,
                 folderURL: dir,
                 playlistURL: variant.url,
                 source: source,
                 subtitle: subtitle
             )
         }
-        activeTasks[key] = task
+        activeTasks[key] = (token, task)
+        lastTasks[key] = task
     }
 
     func pause(filmKey: String) {
-        activeTasks[filmKey]?.cancel()
-        activeTasks[filmKey] = nil
+        let running = activeTasks.removeValue(forKey: filmKey)
+        running?.task.cancel()
         mutateRecord(filmKey) { rec in
             if rec.status == .downloading {
                 rec.status = .paused
@@ -542,7 +673,8 @@ final class OfflineDownloadManager: ObservableObject {
             saveIndex()
             return
         }
-        activeTasks[filmKey]?.cancel()
+        let previousTask = activeTasks.removeValue(forKey: filmKey)?.task ?? lastTasks[filmKey]
+        previousTask?.cancel()
         mutateRecord(filmKey) { rec in
             rec.status = .downloading
             rec.errorMessage = nil
@@ -550,33 +682,85 @@ final class OfflineDownloadManager: ObservableObject {
         }
         saveIndex()
 
+        let token = UUID()
         let task = Task<Void, Never> { [weak self] in
-            guard let self else { return }
-            await self.executePlan(filmKey: filmKey, folderURL: dir, plan: plan)
+            if let previousTask {
+                await previousTask.value
+            }
+            guard let self, !Task.isCancelled, self.isCurrentTask(filmKey, token: token) else { return }
+            if plan.segmentURLs.isEmpty {
+                let origins = Set([FilmSource.origin(plan.playlistURL), FilmSource.origin(plan.pageURL)])
+                    .union(plan.subtitleURL.map { [FilmSource.origin($0)] } ?? [])
+                let cookies = await self.cookieLoader(origins)
+                guard !Task.isCancelled, self.isCurrentTask(filmKey, token: token) else { return }
+                let source = FilmSource(
+                    url: plan.playlistURL,
+                    page: plan.pageURL,
+                    userAgent: plan.userAgent,
+                    referrerPolicy: plan.referrerPolicy,
+                    cors: plan.cors,
+                    origins: origins,
+                    cookies: cookies,
+                    playlists: [plan.playlistURL]
+                )
+                let subtitle = plan.subtitleURL.map {
+                    SubtitleTrack(url: $0, label: plan.subtitleLabel ?? "中文字幕", lang: "zh")
+                }
+                await self.runFreshDownload(
+                    filmKey: filmKey,
+                    token: token,
+                    folderURL: dir,
+                    playlistURL: plan.playlistURL,
+                    source: source,
+                    subtitle: subtitle
+                )
+            } else {
+                await self.executePlan(filmKey: filmKey, token: token, folderURL: dir, plan: plan)
+            }
         }
-        activeTasks[filmKey] = task
+        activeTasks[filmKey] = (token, task)
+        lastTasks[filmKey] = task
     }
 
     func delete(filmKey: String) {
-        activeTasks[filmKey]?.cancel()
-        activeTasks[filmKey] = nil
+        let running = activeTasks.removeValue(forKey: filmKey)?.task ?? lastTasks.removeValue(forKey: filmKey)
+        lastTasks.removeValue(forKey: filmKey)
+        running?.cancel()
         preloadedSubtitles.removeValue(forKey: filmKey)
-        if let rec = record(forKey: filmKey) {
-            try? FileManager.default.removeItem(at: movieDirectory(for: rec))
-        }
+        let dir = record(forKey: filmKey).map { movieDirectory(for: $0) }
         records.removeAll { $0.id == filmKey }
         saveIndex()
+        if let dir {
+            try? FileManager.default.removeItem(at: dir)
+            if let prevTask = running {
+                Task {
+                    await prevTask.value
+                    try? FileManager.default.removeItem(at: dir)
+                }
+            }
+        }
     }
 
     func deleteAll() {
-        for task in activeTasks.values { task.cancel() }
+        let runningTasks = Array(activeTasks.values.map(\.task)) + Array(lastTasks.values)
         activeTasks.removeAll()
+        lastTasks.removeAll()
+        for task in runningTasks { task.cancel() }
         preloadedSubtitles.removeAll()
-        for rec in records {
-            try? FileManager.default.removeItem(at: movieDirectory(for: rec))
-        }
+        let dirs = records.map { movieDirectory(for: $0) }
         records.removeAll()
         saveIndex()
+        for dir in dirs {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        if !runningTasks.isEmpty {
+            Task {
+                for task in runningTasks { await task.value }
+                for dir in dirs {
+                    try? FileManager.default.removeItem(at: dir)
+                }
+            }
+        }
     }
 
     private func upsert(_ record: OfflineMovieRecord) {
@@ -594,27 +778,30 @@ final class OfflineDownloadManager: ObservableObject {
 
     private func runFreshDownload(
         filmKey: String,
+        token: UUID,
         folderURL: URL,
         playlistURL: URL,
         source: FilmSource,
         subtitle: SubtitleTrack?
     ) async {
         defer {
-            if activeTasks[filmKey]?.isCancelled == false {
-                activeTasks[filmKey] = nil
+            if isCurrentTask(filmKey, token: token) {
+                activeTasks.removeValue(forKey: filmKey)
             }
         }
         do {
+            try Task.checkCancellation()
+            guard isCurrentTask(filmKey, token: token) else { return }
             guard hasEnoughFreeStorage() else {
                 throw OfflineError.insufficientStorage
             }
             let manifestText: String
             let baseURL: URL
-            if let cachedManifest = VideoDiskCache.shared.readManifest(for: playlistURL) {
+            if let cachedManifest = readDiskManifest(playlistURL) {
                 manifestText = cachedManifest
                 baseURL = playlistURL
             } else {
-                let (data, finalURL) = try await Self.fetchData(url: playlistURL, source: source, allowGzip: true)
+                let (data, finalURL) = try await dataFetcher(playlistURL, source, true, 3)
                 let raw = String(decoding: data, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\u{FEFF}"))
                 guard raw.hasPrefix("#EXTM3U") else {
                     throw OfflineError.invalidManifest
@@ -623,13 +810,18 @@ final class OfflineDownloadManager: ObservableObject {
                 baseURL = finalURL
             }
             try Task.checkCancellation()
+            guard isCurrentTask(filmKey, token: token) else { return }
 
             let parsed = try parseAndRewritePlaylist(manifestText, base: baseURL)
             guard !parsed.segmentURLs.isEmpty else {
                 throw OfflineError.invalidManifest
             }
 
-            try Data(parsed.localM3U8.utf8).write(
+            let localManifestData = Data(parsed.localM3U8.utf8)
+            guard hasEnoughFreeStorage(extraBytes: Int64(localManifestData.count)) else {
+                throw OfflineError.insufficientStorage
+            }
+            try localManifestData.write(
                 to: folderURL.appending(path: "index.m3u8", directoryHint: .notDirectory),
                 options: .atomic
             )
@@ -644,25 +836,24 @@ final class OfflineDownloadManager: ObservableObject {
                 mapAssets: parsed.mapAssets,
                 subtitleURL: subtitle?.url,
                 subtitleLabel: subtitle?.label,
-                segmentURLs: parsed.segmentURLs
+                segmentURLs: parsed.segmentURLs,
+                segmentSizes: [:],
+                assetSizes: [:]
             )
-            if let planData = try? JSONEncoder().encode(plan) {
-                try? planData.write(
-                    to: folderURL.appending(path: "manifest_source.json", directoryHint: .notDirectory),
-                    options: .atomic
-                )
-            }
+            try writePlan(plan, to: folderURL)
+            guard !Task.isCancelled, isCurrentTask(filmKey, token: token) else { return }
             mutateRecord(filmKey) { rec in
                 rec.totalSegments = parsed.segmentURLs.count
                 rec.updatedAt = Date()
             }
             saveIndex()
-            await executePlan(filmKey: filmKey, folderURL: folderURL, plan: plan)
+            await executePlan(filmKey: filmKey, token: token, folderURL: folderURL, plan: plan)
         } catch is CancellationError {
             return
         } catch OfflineError.insufficientStorage {
-            markPausedForLowStorage(filmKey)
+            markPausedForLowStorage(filmKey, token: token)
         } catch {
+            guard isCurrentTask(filmKey, token: token) else { return }
             mutateRecord(filmKey) { rec in
                 rec.status = .failed
                 rec.errorMessage = error.localizedDescription
@@ -672,7 +863,8 @@ final class OfflineDownloadManager: ObservableObject {
         }
     }
 
-    private func markPausedForLowStorage(_ filmKey: String) {
+    private func markPausedForLowStorage(_ filmKey: String, token: UUID) {
+        guard isCurrentTask(filmKey, token: token) else { return }
         mutateRecord(filmKey) { rec in
             if rec.status == .downloading {
                 rec.status = .paused
@@ -683,18 +875,25 @@ final class OfflineDownloadManager: ObservableObject {
         saveIndex()
     }
 
-    private func executePlan(filmKey: String, folderURL: URL, plan: OfflineDownloadPlan) async {
+    private func executePlan(filmKey: String, token: UUID, folderURL: URL, plan initialPlan: OfflineDownloadPlan) async {
         defer {
-            activeTasks[filmKey] = nil
+            if isCurrentTask(filmKey, token: token) {
+                activeTasks.removeValue(forKey: filmKey)
+            }
         }
+        var plan = initialPlan
+        let tracksSegmentSizes = plan.segmentSizes != nil
+        let tracksAssetSizes = plan.assetSizes != nil
+        var verifiedSegmentSizes = plan.segmentSizes ?? [:]
+        var verifiedAssetSizes = plan.assetSizes ?? [:]
         let keyAssets = plan.resolvedKeyAssets
         let mapAssets = plan.resolvedMapAssets
         let origins = Set([FilmSource.origin(plan.playlistURL), FilmSource.origin(plan.pageURL)])
             .union(keyAssets.map { FilmSource.origin($0.remoteURL) })
             .union(mapAssets.map { FilmSource.origin($0.remoteURL) })
             .union(plan.subtitleURL.map { [FilmSource.origin($0)] } ?? [])
-        let allCookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
-        let cookies = FilmSource.sessionCookies(allCookies, for: origins)
+        let cookies = await cookieLoader(origins)
+        guard !Task.isCancelled, isCurrentTask(filmKey, token: token) else { return }
         let source = FilmSource(
             url: plan.playlistURL,
             page: plan.pageURL,
@@ -706,67 +905,112 @@ final class OfflineDownloadManager: ObservableObject {
             playlists: [plan.playlistURL]
         )
 
+        func persistPlanSizes() {
+            guard activeTasks[filmKey] == nil || isCurrentTask(filmKey, token: token) else { return }
+            guard FileManager.default.fileExists(atPath: folderURL.path) else { return }
+            plan.segmentSizes = verifiedSegmentSizes
+            plan.assetSizes = verifiedAssetSizes
+            try? writePlan(plan, to: folderURL)
+        }
+
         do {
+            try Task.checkCancellation()
+            guard isCurrentTask(filmKey, token: token) else { return }
             guard hasEnoughFreeStorage() else {
                 throw OfflineError.insufficientStorage
             }
-            // 1. 下载全部 AES-128 密钥与 fMP4 初始化段（优先复用本地磁盘缓存）
+            guard Self.isValidLocalManifest(at: folderURL) else {
+                throw OfflineError.missingLocalManifest
+            }
+
+            let fm = FileManager.default
+            // 1. 下载全部 AES-128 密钥与 fMP4 初始化段（校验已有文件字节数，优先复用本地磁盘缓存）
             for asset in keyAssets + mapAssets {
+                try Task.checkCancellation()
+                guard isCurrentTask(filmKey, token: token) else { return }
                 let targetFile = folderURL.appending(path: asset.fileName, directoryHint: .notDirectory)
-                if !FileManager.default.fileExists(atPath: targetFile.path) {
+                let existingSize = (try? fm.attributesOfItem(atPath: targetFile.path)[.size] as? NSNumber)?.int64Value ?? 0
+                let assetValid: Bool
+                if tracksAssetSizes {
+                    assetValid = existingSize > 0 && verifiedAssetSizes[asset.fileName] == existingSize
+                } else {
+                    assetValid = existingSize > 0
+                }
+                if !assetValid {
+                    try? fm.removeItem(at: targetFile)
                     let assetData: Data
-                    if let cached = await Self.readDiskCache(for: asset.remoteURL) {
+                    if let cached = await readDiskSegment(asset.remoteURL) {
                         assetData = cached
                     } else {
-                        assetData = try await Self.fetchData(url: asset.remoteURL, source: source, allowGzip: false).data
+                        assetData = try await dataFetcher(asset.remoteURL, source, false, 3).data
                     }
                     try Task.checkCancellation()
+                    guard isCurrentTask(filmKey, token: token) else { return }
                     guard hasEnoughFreeStorage(extraBytes: Int64(assetData.count)) else {
                         throw OfflineError.insufficientStorage
                     }
                     try assetData.write(to: targetFile, options: .atomic)
+                    verifiedAssetSizes[asset.fileName] = Int64(assetData.count)
+                    persistPlanSizes()
                 }
             }
             try Task.checkCancellation()
+            guard isCurrentTask(filmKey, token: token) else { return }
 
-            // 2. 字幕按需落盘（优先复用播放会话已载入的有效 WebVTT；失败不阻断视频缓存）
+            // 2. 字幕按需落盘（仅当已有文件有效或原子写入成功时标 true，否则重置为 false；失败不阻断视频缓存）
             let vttFile = folderURL.appending(path: "subtitle.vtt", directoryHint: .notDirectory)
-            if FileManager.default.fileExists(atPath: vttFile.path) {
+            var hasValidSubtitle = false
+            if fm.fileExists(atPath: vttFile.path) {
                 if let existingData = try? Data(contentsOf: vttFile), Self.isValidWebVTT(existingData) {
-                    mutateRecord(filmKey) { $0.hasSubtitle = true }
+                    hasValidSubtitle = true
                 } else {
-                    try? FileManager.default.removeItem(at: vttFile)
+                    try? fm.removeItem(at: vttFile)
                 }
             }
-            if !FileManager.default.fileExists(atPath: vttFile.path) {
-                if let preloaded = preloadedSubtitles[filmKey], Self.isValidWebVTT(preloaded) {
-                    if hasEnoughFreeStorage(extraBytes: Int64(preloaded.count)) {
-                        try? preloaded.write(to: vttFile, options: .atomic)
-                        mutateRecord(filmKey) { $0.hasSubtitle = true }
-                    }
+            if !hasValidSubtitle {
+                if let preloaded = preloadedSubtitles[filmKey],
+                   Self.isValidWebVTT(preloaded),
+                   hasEnoughFreeStorage(extraBytes: Int64(preloaded.count)) {
+                    do {
+                        try preloaded.write(to: vttFile, options: .atomic)
+                        hasValidSubtitle = true
+                    } catch {}
                 } else if let subURL = plan.subtitleURL,
-                          let subData = try? await Self.fetchSubtitleData(url: subURL, source: source),
-                          Self.isValidWebVTT(subData) {
-                    if hasEnoughFreeStorage(extraBytes: Int64(subData.count)) {
-                        try? subData.write(to: vttFile, options: .atomic)
-                        mutateRecord(filmKey) { $0.hasSubtitle = true }
-                    }
+                          let subData = try? await subtitleFetcher(subURL, source),
+                          Self.isValidWebVTT(subData),
+                          hasEnoughFreeStorage(extraBytes: Int64(subData.count)) {
+                    do {
+                        try subData.write(to: vttFile, options: .atomic)
+                        hasValidSubtitle = true
+                    } catch {}
                 }
             }
+            try Task.checkCancellation()
+            guard isCurrentTask(filmKey, token: token) else { return }
+            mutateRecord(filmKey) { $0.hasSubtitle = hasValidSubtitle }
 
-            // 3. 统计已有断点分片，构建待下载列表
+            // 3. 统计已有断点分片（比对已知预期长度，防止截断残片被误复用）
             let total = plan.segmentURLs.count
             var completed = 0
             var totalBytes: Int64 = 0
             var pendingIndices: [Int] = []
-            let fm = FileManager.default
             for idx in 0..<total {
                 let segFile = folderURL.appending(path: "seg-\(idx).ts", directoryHint: .notDirectory)
-                if let attrs = try? fm.attributesOfItem(atPath: segFile.path),
-                   let size = attrs[.size] as? NSNumber, size.int64Value > 0 {
-                    completed += 1
-                    totalBytes += size.int64Value
+                let actualSize = (try? fm.attributesOfItem(atPath: segFile.path)[.size] as? NSNumber)?.int64Value ?? 0
+                let segValid: Bool
+                if tracksSegmentSizes {
+                    segValid = actualSize > 0 && verifiedSegmentSizes[idx] == actualSize
                 } else {
+                    segValid = actualSize > 0
+                }
+                if segValid {
+                    completed += 1
+                    totalBytes += actualSize
+                } else {
+                    if fm.fileExists(atPath: segFile.path) {
+                        try? fm.removeItem(at: segFile)
+                    }
+                    verifiedSegmentSizes.removeValue(forKey: idx)
                     pendingIndices.append(idx)
                 }
             }
@@ -782,7 +1026,10 @@ final class OfflineDownloadManager: ObservableObject {
             var nextCursor = 0
             var lastSavedAt = ContinuousClock.now
             let checkDir = rootDirectory
-            try await withThrowingTaskGroup(of: Int64.self) { group in
+            let diskSegReader = readDiskSegment
+            let fetcher = dataFetcher
+            let capProvider = capacityProvider
+            try await withThrowingTaskGroup(of: (index: Int, bytes: Int64).self) { group in
                 let maxConcurrent = 2
                 func enqueueNext() {
                     guard nextCursor < pendingIndices.count else { return }
@@ -792,31 +1039,36 @@ final class OfflineDownloadManager: ObservableObject {
                     let targetFile = folderURL.appending(path: "seg-\(segIdx).ts", directoryHint: .notDirectory)
                     group.addTask {
                         try Task.checkCancellation()
-                        guard Self.hasEnoughFreeStorage(at: checkDir) else {
+                        guard Self.hasEnoughFreeStorage(at: checkDir, capacityProvider: capProvider) else {
                             throw OfflineError.insufficientStorage
                         }
                         let data: Data
-                        if let cached = await Self.readDiskCache(for: remoteURL) {
+                        if let cached = await diskSegReader(remoteURL) {
                             data = cached
                         } else {
-                            data = try await Self.fetchData(url: remoteURL, source: source, allowGzip: false).data
+                            data = try await fetcher(remoteURL, source, false, 3).data
                         }
                         try Task.checkCancellation()
-                        guard Self.hasEnoughFreeStorage(at: checkDir, extraBytes: Int64(data.count)) else {
+                        guard Self.hasEnoughFreeStorage(at: checkDir, extraBytes: Int64(data.count), capacityProvider: capProvider) else {
                             throw OfflineError.insufficientStorage
                         }
                         try data.write(to: targetFile, options: .atomic)
-                        return Int64(data.count)
+                        return (segIdx, Int64(data.count))
                     }
                 }
 
                 for _ in 0..<min(maxConcurrent, pendingIndices.count) {
                     enqueueNext()
                 }
-                while let bytes = try await group.next() {
+                while let result = try await group.next() {
                     try Task.checkCancellation()
+                    guard isCurrentTask(filmKey, token: token) else {
+                        group.cancelAll()
+                        throw CancellationError()
+                    }
+                    verifiedSegmentSizes[result.index] = result.bytes
                     completed += 1
-                    totalBytes += bytes
+                    totalBytes += result.bytes
                     mutateRecord(filmKey) { rec in
                         rec.completedSegments = completed
                         rec.downloadedBytes = totalBytes
@@ -824,10 +1076,18 @@ final class OfflineDownloadManager: ObservableObject {
                     }
                     if lastSavedAt.duration(to: .now).components.seconds >= 3 {
                         lastSavedAt = .now
+                        persistPlanSizes()
                         saveIndex()
                     }
                     enqueueNext()
                 }
+            }
+
+            try Task.checkCancellation()
+            guard isCurrentTask(filmKey, token: token) else { return }
+            guard Self.isValidLocalManifest(at: folderURL) else {
+                persistPlanSizes()
+                throw OfflineError.missingLocalManifest
             }
 
             try? FileManager.default.removeItem(at: folderURL.appending(path: "manifest_source.json", directoryHint: .notDirectory))
@@ -841,11 +1101,17 @@ final class OfflineDownloadManager: ObservableObject {
             }
             saveIndex()
         } catch is CancellationError {
-            saveIndex()
+            persistPlanSizes()
+            if isCurrentTask(filmKey, token: token) {
+                saveIndex()
+            }
             return
         } catch OfflineError.insufficientStorage {
-            markPausedForLowStorage(filmKey)
+            persistPlanSizes()
+            markPausedForLowStorage(filmKey, token: token)
         } catch {
+            persistPlanSizes()
+            guard isCurrentTask(filmKey, token: token) else { return }
             mutateRecord(filmKey) { rec in
                 if rec.status == .downloading {
                     rec.status = .failed
@@ -1002,6 +1268,7 @@ final class OfflineDownloadManager: ObservableObject {
 
     private enum OfflineError: LocalizedError {
         case invalidManifest
+        case missingLocalManifest
         case invalidSubtitle
         case insufficientStorage
         case networkFailed
@@ -1010,6 +1277,7 @@ final class OfflineDownloadManager: ObservableObject {
         var errorDescription: String? {
             switch self {
             case .invalidManifest: return "无法解析影片播放列表"
+            case .missingLocalManifest: return "离线播放列表缺失或损坏，请重新缓存"
             case .invalidSubtitle: return "字幕响应无效"
             case .insufficientStorage: return OfflineDownloadManager.lowStorageMessage
             case .networkFailed: return "网络连接失败，请稍后重试"
