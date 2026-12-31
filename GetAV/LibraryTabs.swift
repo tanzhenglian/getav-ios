@@ -64,7 +64,7 @@ struct LibraryTabs: View {
             }
         }
         .tabViewStyle(.tabBarOnly)
-        .tabBarMinimizeBehavior(.onScrollDown)
+        .tabBarMinimizeBehavior(.never)
         .environment(\.horizontalSizeClass, .compact)
         .tint(rose)
         .environment(\.homeCovers, HomeCovers.shared)
@@ -145,7 +145,6 @@ private struct LibraryPage<Content: View>: View {
                     case .collection(let link):
                         RemoteListing(url: link.url, script: library.searchScript, openDetail: { push(.detail($0)) })
                             .navigationTitle(link.name).navigationBarTitleDisplayMode(.inline)
-                            .toolbar(.hidden, for: .tabBar)
                     case .directory(let link, .actors):
                         ActorsDirectoryView(link: link)
                     case .directory(let link, let page):
@@ -865,7 +864,6 @@ private struct DirectoryListing: View {
             }
         }
         .navigationTitle(link.name).navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
         .onAppear { catalog.activate() }
         .onDisappear { catalog.deactivate() }
     }
@@ -931,15 +929,32 @@ private struct FavoritesView: View {
 private struct MineView: View {
     @EnvironmentObject private var library: FilmLibrary
     @ObservedObject private var siteSettings = SiteSettings.shared
+    @ObservedObject private var offlineDownloads = OfflineDownloadManager.shared
     @AppStorage("getav.player.rate") private var rate = 1.0
     @AppStorage("getav.library.cardPreviews") private var cardPreviews = true
     @State private var confirmClear = false
     @State private var confirmClearCache = false
+    @State private var confirmClearVideoCache = false
     @State private var cacheBytes: Int64 = 0
+    @State private var videoCacheBytes: Int64 = 0
+    @State private var resolvingHistoryFilmKey: String?
+    @State private var pendingHistoryDownload: (film: Film, media: FilmSSRMedia, variants: [VideoQualityOption])?
+    @State private var historyDownloadNotice: String?
     let openDetail: (Film) -> Void
 
     private var formattedCacheSize: String {
         ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file)
+    }
+
+    private var formattedVideoCacheSize: String {
+        ByteCountFormatter.string(fromByteCount: videoCacheBytes, countStyle: .file)
+    }
+
+    private var formattedOfflineSummary: String {
+        let count = offlineDownloads.records.count
+        guard count > 0 else { return "暂无" }
+        let size = ByteCountFormatter.string(fromByteCount: offlineDownloads.totalDiskBytes, countStyle: .file)
+        return "\(count) 部 · \(size)"
     }
 
     var body: some View {
@@ -972,10 +987,24 @@ private struct MineView: View {
                 }
                 .pickerStyle(.navigationLink)
             }
-            Section("存储与缓存") {
+            Section("离线缓存") {
+                NavigationLink {
+                    OfflineDownloadsView(openDetail: openDetail)
+                } label: {
+                    LabeledContent("已缓存影片", value: formattedOfflineSummary)
+                }
+            }
+            Section {
                 LabeledContent("图片与推荐缓存", value: formattedCacheSize)
-                Button("清理缓存", role: .destructive) { confirmClearCache = true }
+                LabeledContent("视频播放缓存", value: formattedVideoCacheSize)
+                Button("清理图片缓存", role: .destructive) { confirmClearCache = true }
                     .disabled(cacheBytes == 0)
+                Button("清理视频缓存", role: .destructive) { confirmClearVideoCache = true }
+                    .disabled(videoCacheBytes == 0)
+            } header: {
+                Text("存储与缓存")
+            } footer: {
+                Text("已看过的视频分片自动缓存到本地（上限 8 GB，满额自动清理最久未看片段），再次播放或回看可秒开。")
             }
             Section {
                 LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")
@@ -985,14 +1014,57 @@ private struct MineView: View {
                     Text("暂无观看记录").foregroundStyle(.secondary)
                 } else {
                     ForEach(library.history) { entry in
-                        Button { openDetail(entry.film) } label: {
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(entry.film.title).lineLimit(2).foregroundStyle(.primary)
-                                Text(entry.film.code + " · " + PlayerPreferences.clock(entry.seconds))
-                                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        HStack(spacing: 10) {
+                            Button { openDetail(entry.film) } label: {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(entry.film.title).lineLimit(2).foregroundStyle(.primary)
+                                    HStack(spacing: 6) {
+                                        Text(entry.film.code + " · " + PlayerPreferences.clock(entry.seconds))
+                                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                        if let rec = offlineDownloads.record(for: entry.film) {
+                                            historyOfflineBadge(for: rec)
+                                        }
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
+                            }.buttonStyle(.plain)
+
+                            historyOfflineButton(for: entry.film)
+                                .popover(
+                                    isPresented: Binding(
+                                        get: { pendingHistoryDownload?.film.libraryKey == entry.film.libraryKey },
+                                        set: {
+                                            if !$0 && pendingHistoryDownload?.film.libraryKey == entry.film.libraryKey {
+                                                pendingHistoryDownload = nil
+                                            }
+                                        }
+                                    )
+                                ) {
+                                    if let pending = pendingHistoryDownload,
+                                       pending.film.libraryKey == entry.film.libraryKey {
+                                        CompactOfflineQualityPopover(variants: pending.variants) { variant in
+                                            offlineDownloads.startDownload(
+                                                film: pending.film,
+                                                variant: variant,
+                                                ssrMedia: pending.media
+                                            )
+                                            pendingHistoryDownload = nil
+                                        }
+                                    }
+                                }
+                        }
+                        .swipeActions(edge: .trailing) {
+                            if let rec = offlineDownloads.record(for: entry.film) {
+                                Button("删除缓存", role: .destructive) {
+                                    offlineDownloads.delete(filmKey: rec.id)
+                                }
+                            } else {
+                                Button("离线缓存") {
+                                    prepareHistoryDownload(for: entry.film)
+                                }
+                                .tint(rose)
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
-                        }.buttonStyle(.plain)
+                        }
                     }
                 }
             } header: {
@@ -1005,7 +1077,12 @@ private struct MineView: View {
         }
         .scrollContentBackground(.hidden)
         .navigationTitle("我的")
-        .onAppear { Task { cacheBytes = await HomeCovers.shared.cacheSizeBytes() } }
+        .onAppear {
+            Task {
+                cacheBytes = await HomeCovers.shared.cacheSizeBytes()
+                videoCacheBytes = await VideoDiskCache.shared.totalSizeBytes()
+            }
+        }
         .alert("清空本机观看记录？", isPresented: $confirmClear) {
             Button("清空观看记录", role: .destructive) { library.clearHistory() }
             Button("取消", role: .cancel) {}
@@ -1019,7 +1096,113 @@ private struct MineView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("仅清理封面图片与首页缓存，不会影响收藏和观看记录。")
+            Text("仅清理封面图片与首页缓存，不会影响收藏、观看记录和本地视频缓存。")
+        }
+        .alert("清理本地视频缓存？", isPresented: $confirmClearVideoCache) {
+            Button("清理视频缓存", role: .destructive) {
+                Task {
+                    await VideoDiskCache.shared.clearAll()
+                    videoCacheBytes = await VideoDiskCache.shared.totalSizeBytes()
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将清空已缓存到本地的视频分片，下次播放需重新联网加载；不会影响收藏、观看记录和已保存的离线影片。")
+        }
+        .alert(
+            "无法离线缓存",
+            isPresented: Binding(
+                get: { historyDownloadNotice != nil },
+                set: { if !$0 { historyDownloadNotice = nil } }
+            )
+        ) {
+            Button("知道了", role: .cancel) { historyDownloadNotice = nil }
+        } message: {
+            Text(historyDownloadNotice ?? "")
+        }
+    }
+
+    @ViewBuilder
+    private func historyOfflineBadge(for rec: OfflineMovieRecord) -> some View {
+        switch rec.status {
+        case .completed:
+            Text("已离线 · \(rec.qualityLabel)")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.green)
+        case .downloading:
+            Text("缓存 \(Int((rec.progress * 100).rounded()))%")
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(rose)
+        case .paused:
+            Text("已暂停 \(Int((rec.progress * 100).rounded()))%")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.orange)
+        case .failed:
+            Text("缓存失败")
+                .font(.caption2)
+                .foregroundStyle(.red)
+        }
+    }
+
+    @ViewBuilder
+    private func historyOfflineButton(for film: Film) -> some View {
+        if resolvingHistoryFilmKey == film.libraryKey {
+            ProgressView()
+                .controlSize(.small)
+                .frame(width: 32, height: 32)
+        } else if let rec = offlineDownloads.record(for: film) {
+            switch rec.status {
+            case .completed:
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.green)
+                    .frame(width: 32, height: 32)
+            case .downloading:
+                Button { offlineDownloads.pause(filmKey: rec.id) } label: {
+                    Image(systemName: "pause.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.orange)
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("暂停缓存")
+            case .paused, .failed:
+                Button { offlineDownloads.resume(filmKey: rec.id) } label: {
+                    Image(systemName: "arrow.clockwise.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(rose)
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("继续缓存")
+            }
+        } else {
+            Button { prepareHistoryDownload(for: film) } label: {
+                Image(systemName: "arrow.down.circle")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 32, height: 32)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("离线缓存")
+        }
+    }
+
+    private func prepareHistoryDownload(for film: Film) {
+        guard resolvingHistoryFilmKey == nil else { return }
+        resolvingHistoryFilmKey = film.libraryKey
+        Task {
+            defer { resolvingHistoryFilmKey = nil }
+            guard let media = await Catalog.fetchSSRMedia(for: film.url) else {
+                historyDownloadNotice = "暂未直接读取到该片源，请先点进影片详情页播放后再点「离线缓存」。"
+                return
+            }
+            let variants = OfflineDownloadManager.selectableVariants(from: media)
+            guard !variants.isEmpty else {
+                historyDownloadNotice = "未找到可下载的清晰度档位，请点进影片详情页尝试缓存。"
+                return
+            }
+            pendingHistoryDownload = (film, media, variants)
         }
     }
 }

@@ -24,7 +24,6 @@ struct VideoQualityOption: Equatable, Hashable, Identifiable, Sendable {
     let height: Int
     let bandwidth: Int
     let isAuto: Bool
-    let isHighestFastStart: Bool
 
     init(
         url: URL,
@@ -32,8 +31,7 @@ struct VideoQualityOption: Equatable, Hashable, Identifiable, Sendable {
         width: Int = 0,
         height: Int,
         bandwidth: Int,
-        isAuto: Bool = false,
-        isHighestFastStart: Bool = false
+        isAuto: Bool = false
     ) {
         self.url = url
         self.label = label
@@ -41,11 +39,9 @@ struct VideoQualityOption: Equatable, Hashable, Identifiable, Sendable {
         self.height = height
         self.bandwidth = bandwidth
         self.isAuto = isAuto
-        self.isHighestFastStart = isHighestFastStart
     }
 
     var id: String {
-        if isHighestFastStart { return "highest-fast-start" }
         if isAuto { return "auto" }
         return url.absoluteString
     }
@@ -56,6 +52,13 @@ struct VideoQualityOption: Equatable, Hashable, Identifiable, Sendable {
         if height > 0 { return "\(height)p" }
         return label
     }
+}
+
+struct VideoSourceLine: Equatable, Hashable, Identifiable, Sendable {
+    let id: String
+    let label: String
+    let url: URL
+    let variants: [VideoQualityOption]
 }
 
 /// 轻量 WebVTT 字幕解析器，支持原生 AVPlayer 画面叠加显示 GetAV AI 精校字幕。
@@ -153,6 +156,8 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
     @Published private(set) var activeSubtitleText: String? = nil
     @Published private(set) var qualityOptions: [VideoQualityOption] = []
     @Published private(set) var selectedQuality: VideoQualityOption? = nil
+    @Published private(set) var sourceLines: [VideoSourceLine] = []
+    @Published private(set) var selectedSourceLine: VideoSourceLine? = nil
 
     let player = AVPlayer()
     private var timeObserver: Any?
@@ -170,46 +175,100 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
     private var lastFailure: String?
 
     private var active = false
+    private var filmFrameHandlerInstalled = false
     private var generation = 0
     private var frames = [String: WKFrameInfo]()
     private var resolving: Task<Void, Never>?
     private var timeout: Task<Void, Never>?
-    private var fastStartUpgradeTask: Task<Void, Never>?
-    private var fastStartUpgradePending = false
     private var relay: MediaSessionRelay?
+    private var offlineServer: OfflineMediaServer?
     private var source: FilmSource?
+
+    var downloadableVariants: [VideoQualityOption] {
+        OfflineDownloadManager.selectableVariants(from: rawVariants)
+    }
+
+    var activeDownloadContext: (source: FilmSource, subtitle: SubtitleTrack?)? {
+        guard let source else { return nil }
+        return (source, selectedSubtitleTrack ?? subtitleTracks.first)
+    }
+    enum SeekSource: String {
+        case slider, skip, jump, restore, other
+    }
+
+    private struct ActiveSeekDiag {
+        let seq: Int
+        let from: Double
+        let target: Double
+        let source: SeekSource
+        let startedAt: ContinuousClock.Instant
+        let wasPlaying: Bool
+    }
+
+    private static let normalForwardBufferDuration: TimeInterval = 35
+    private static let seekRecoveryForwardBufferDuration: TimeInterval = 3
+    private static let seekImmediatePlayMinBuffer: Double = 2.5
+    private static let autoSeekCap480BitRate: Double = 1_300_000
+
+    private var activeSeekDiag: ActiveSeekDiag?
+    private var activeSeekRecoverySeq: Int?
+    private var seekCallbackCompletedSeq: Int?
+    private var seekImmediatePlayTriggeredSeq: Int?
+    private var skipCoalesceTask: Task<Void, Never>?
+    private var seekBitrateReleaseTask: Task<Void, Never>?
     private var itemObservation: NSKeyValueObservation?
+    private var bufferRangesObservation: NSKeyValueObservation?
+    private var bufferEmptyObservation: NSKeyValueObservation?
+    private var bufferLikelyObservation: NSKeyValueObservation?
+    private var sizeObservation: NSKeyValueObservation?
     private var playbackObservation: NSKeyValueObservation?
     private var externalPlaybackObservation: NSKeyValueObservation?
     private var routeObserver: NSObjectProtocol?
     private var failureObserver: NSObjectProtocol?
     private var endObserver: NSObjectProtocol?
+    private var accessLogObserver: NSObjectProtocol?
+    private var lastLoggedResolution: String?
     private var usingLANRelay = false
 
     private let excerptLength: Double?
-    var usingSystemControls = false
+    var usingSystemControls = false {
+        didSet {
+            guard usingSystemControls != oldValue, active else { return }
+            let cur = player.currentItem?.currentTime().seconds ?? 0
+            let safeCur = cur.isFinite ? cur : 0
+            let bufRem = player.currentItem.map { max(0, bufferedEnd(for: $0, at: safeCur) - safeCur) } ?? 0
+            PlaybackDiag.log("FULLSCREEN active=\(usingSystemControls) cur=\(String(format: "%.1f", safeCur)) bufRem=\(String(format: "%.1f", bufRem))")
+        }
+    }
 
     init(entry: URL, excerptLength: Double? = nil, existingWebView: WKWebView? = nil) {
         self.excerptLength = excerptLength
         if let existingWebView {
             super.init(reusing: existingWebView, entry: entry)
         } else {
-            super.init(entry: entry, autoplay: true)
-            webView.frame.size = CGSize(width: 390, height: 700)
-            installMediaScripts(allowAudio: false)
+            super.init(entry: entry, autoplay: true, lazy: true)
         }
         player.allowsExternalPlayback = true
         player.usesExternalPlaybackWhileExternalScreenIsActive = true
         player.externalPlaybackVideoGravity = .resizeAspect
     }
 
-    func start(at seconds: Double, rate: Double, volume: Double) {
-        guard !active else { return }
+    override func configureWebView(_ webView: WKWebView) {
+        webView.frame.size = CGSize(width: 390, height: 700)
+        installMediaScripts(allowAudio: mode == .webPlayer, on: webView)
+        if active && !filmFrameHandlerInstalled {
+            filmFrameHandlerInstalled = true
+            webView.configuration.userContentController.add(WeakScriptMessageHandler(self), contentWorld: .defaultClient, name: "filmFrame")
+        }
+    }
+
+    private func preparePlaybackSession(at seconds: Double, rate: Double, volume: Double) {
         active = true
+        wantsPlayback = true
         let audioSession = AVAudioSession.sharedInstance()
         try? audioSession.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo)
         try? audioSession.setActive(true)
-        webView.configuration.websiteDataStore.httpCookieStore.add(self)
+        WKWebsiteDataStore.default().httpCookieStore.add(self)
         mode = .loading
         resumeTime = seconds
         setRate(rate)
@@ -229,10 +288,20 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
                                                                object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.ensureLANRelayForExternalPlayback() }
         }
-        webView.configuration.userContentController.add(WeakScriptMessageHandler(self), contentWorld: .defaultClient, name: "filmFrame")
-        webView.setAllMediaPlaybackSuspended(true, completionHandler: nil)
+    }
+
+    func start(at seconds: Double, rate: Double, volume: Double) {
+        guard !active else { return }
+        PlaybackDiag.reset("WEBVIEW entry=\(entry.lastPathComponent) resume=\(Int(seconds))")
+        preparePlaybackSession(at: seconds, rate: rate, volume: volume)
+        let targetWebView = webView
+        if !filmFrameHandlerInstalled {
+            filmFrameHandlerInstalled = true
+            targetWebView.configuration.userContentController.add(WeakScriptMessageHandler(self), contentWorld: .defaultClient, name: "filmFrame")
+        }
+        targetWebView.setAllMediaPlaybackSuspended(true, completionHandler: nil)
         if !ownsWebView,
-           let current = webView.url,
+           let current = targetWebView.url,
            Site.allows(current),
            current.lastPathComponent.lowercased() == entry.lastPathComponent.lowercased() {
             began()
@@ -242,9 +311,84 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         }
     }
 
-    private func installMediaScripts(allowAudio: Bool) {
+    /// 详情页单请求 SSR 直出片源：完全跳过隐藏 WKWebView 创建与网页 JS 渲染，直接起播；校验失败时平滑回退 WebView。
+    func startWithSSRMedia(_ ssrMedia: FilmSSRMedia, at seconds: Double, rate: Double, volume: Double) {
+        guard !active else { return }
+        PlaybackDiag.reset("SSR entry=\(entry.lastPathComponent) resume=\(Int(seconds))")
+        preparePlaybackSession(at: seconds, rate: rate, volume: volume)
+        status = "正在连接片源"
+        let current = generation
+        let started = ContinuousClock.now
+        resolving = Task { [weak self] in
+            guard let self else { return }
+            let built = await self.makeSource(from: ssrMedia)
+            guard !Task.isCancelled, self.active, self.generation == current, self.mode == .loading else { return }
+            self.resolving = nil
+            guard let (source, tracks, options, fixedVariants, lines) = built else {
+                PerfLog.logger.info("Playback SSR fallback-to-webview ms=\(PerfLog.elapsedMs(since: started))")
+                self.open()
+                return
+            }
+            PerfLog.logger.info("Playback resolved transport=ssr ms=\(PerfLog.elapsedMs(since: started)) subs=\(tracks.count) qualities=\(options.count) lines=\(lines.count)")
+            self.activateResolvedMedia(source: source, tracks: tracks, options: options, fixedVariants: fixedVariants, lines: lines)
+        }
+    }
+
+    /// 100% 离线播放已缓存到本地的影片：直连本地回环服务与本地字幕，无需联网或解析网页。
+    func startWithOfflineRecord(_ record: OfflineMovieRecord, at seconds: Double, rate: Double, volume: Double) {
+        guard !active else { return }
+        PlaybackDiag.reset("OFFLINE entry=\(entry.lastPathComponent) q=\(record.qualityLabel) resume=\(Int(seconds))")
+        preparePlaybackSession(at: seconds, rate: rate, volume: volume)
+        status = "正在载入离线影片"
+        let current = generation
+        let dir = OfflineDownloadManager.shared.movieDirectory(for: record)
+        let server = OfflineMediaServer(directory: dir)
+        offlineServer = server
+        if let vtt = OfflineDownloadManager.shared.localSubtitleText(for: record) {
+            let track = SubtitleTrack(url: entry, label: record.subtitleLabel ?? "中文字幕", lang: "zh")
+            subtitleTracks = [track]
+            selectedSubtitleTrack = track
+            subtitleCues = WebVTTParser.parse(vtt)
+            refreshActiveSubtitle(at: seconds)
+        }
+        let offlineOption = VideoQualityOption(
+            url: entry,
+            label: "离线 · \(record.qualityLabel)",
+            width: 0,
+            height: record.qualityHeight,
+            bandwidth: 0
+        )
+        qualityOptions = []
+        selectedQuality = offlineOption
+        resolving = Task { [weak self] in
+            do {
+                let preferLAN = self?.isExternalOutputActive ?? false
+                let localURL = try await server.start(preferLAN: preferLAN)
+                guard let self, self.active, !Task.isCancelled, self.generation == current, self.offlineServer === server else {
+                    server.stop()
+                    return
+                }
+                self.usingLANRelay = preferLAN && localURL.host != "127.0.0.1"
+                self.install(AVURLAsset(url: localURL), resumeAt: self.resumeTime)
+            } catch {
+                guard let self, self.active, !Task.isCancelled, self.generation == current else { return }
+                self.showError("离线影片读取失败，请尝试重新缓存。")
+            }
+        }
+    }
+
+    /// 上游详情 SSR 已确认命中 IP 限流/封禁时，直接熔断播放器，避免再发起第二次主站请求。
+    func failRateLimited(_ message: String) {
+        guard !active else { return }
+        active = true
+        needsSiteConfirmation = false
+        showError(message)
+    }
+
+    private func installMediaScripts(allowAudio: Bool, on targetWebView: WKWebView? = nil) {
         guard ownsWebView else { return }
-        let controller = webView.configuration.userContentController
+        guard let target = targetWebView ?? (hasWebView ? webView : nil) else { return }
+        let controller = target.configuration.userContentController
         controller.removeAllUserScripts()
         if allowAudio {
             let allowScript = WKUserScript(
@@ -271,9 +415,10 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         reset()
         mode = .webPlayer
         status = "网页播放器"
-        installMediaScripts(allowAudio: true)
-        webView.configuration.userContentController.removeAllContentRuleLists()
-        webView.setAllMediaPlaybackSuspended(false, completionHandler: nil)
+        let targetWebView = webView
+        installMediaScripts(allowAudio: true, on: targetWebView)
+        targetWebView.configuration.userContentController.removeAllContentRuleLists()
+        targetWebView.setAllMediaPlaybackSuspended(false, completionHandler: nil)
         load(URLRequest(url: entry, cachePolicy: .useProtocolCachePolicy))
     }
 
@@ -283,12 +428,38 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         reloadFilm()
     }
 
+    /// 切换播放线路（如无码 / 原版 / 4K 原版 / 中字），保留当前进度与清晰度偏好无缝续播。
+    func selectSourceLine(_ line: VideoSourceLine) {
+        guard active, mode == .native, let currentSource = source, selectedSourceLine?.id != line.id else { return }
+        resolving?.cancel()
+        resolving = nil
+        let live = pendingSeek ?? player.currentTime().seconds
+        if live.isFinite && live > 0 {
+            resumeTime = live
+        }
+        let previousQuality = selectedQuality
+        selectedSourceLine = line
+        rawVariants = line.variants
+        let displayOptions = Self.buildQualityOptions(from: line.variants, fallbackURL: line.url)
+        qualityOptions = displayOptions
+        let matchedQuality: VideoQualityOption?
+        if previousQuality == nil || previousQuality?.isAuto == true {
+            matchedQuality = displayOptions.first(where: { $0.isAuto }) ?? line.variants.first ?? displayOptions.first
+        } else if let prev = previousQuality, prev.height > 0 {
+            matchedQuality = line.variants.first(where: { $0.height == prev.height }) ?? line.variants.first ?? displayOptions.first
+        } else {
+            matchedQuality = line.variants.first ?? displayOptions.first
+        }
+        selectedQuality = matchedQuality
+        let targetURL = matchedQuality?.isAuto == true ? line.url : (matchedQuality?.url ?? line.url)
+        let syntheticMaster: String? = matchedQuality?.isAuto == true ? Self.buildSyntheticMasterPlaylist(for: line.variants) : nil
+        PlaybackDiag.log("SWITCH_LINE line=\(line.label) q=\(matchedQuality?.label ?? "-") abr=\(syntheticMaster != nil)")
+        installQualitySource(url: targetURL, syntheticMaster: syntheticMaster, basedOn: currentSource, seamless: true)
+    }
+
     /// 切换播放清晰度，保留当前进度无缝续播。
     func selectQuality(_ option: VideoQualityOption) {
         guard active, mode == .native, let currentSource = source, selectedQuality?.id != option.id else { return }
-        fastStartUpgradeTask?.cancel()
-        fastStartUpgradeTask = nil
-        fastStartUpgradePending = false
         resolving?.cancel()
         resolving = nil
         let live = pendingSeek ?? player.currentTime().seconds
@@ -296,8 +467,9 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
             resumeTime = live
         }
         selectedQuality = option
-        let targetURL = option.isHighestFastStart ? (rawVariants.first?.url ?? option.url) : option.url
+        let targetURL = option.url
         let syntheticMaster: String? = option.isAuto ? Self.buildSyntheticMasterPlaylist(for: rawVariants) : nil
+        PlaybackDiag.log("SWITCH_QUALITY q=\(option.label) abr=\(syntheticMaster != nil)")
         installQualitySource(url: targetURL, syntheticMaster: syntheticMaster, basedOn: currentSource, seamless: true)
     }
 
@@ -327,29 +499,6 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
             connectRelay(nextSource, preferLAN: isExternalOutputActive, seamless: seamless, fallbackDirectOnError: nextSource.syntheticMasterPlaylist == nil)
         } else {
             installDirect(nextSource, resumeAt: resumeTime, seamless: seamless)
-        }
-    }
-
-    /// 方案 1：480p 首片秒开并播放稳住 3 秒后，自动无缝切回并锁定最高清（1080p/4K），避免误降 240p。
-    private func scheduleFastStartUpgradeIfNeeded() {
-        guard fastStartUpgradePending, fastStartUpgradeTask == nil,
-              selectedQuality?.isHighestFastStart == true,
-              let highest = rawVariants.first else { return }
-        let current = generation
-        fastStartUpgradeTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(3))
-            guard let self, !Task.isCancelled, self.active, self.mode == .native,
-                  self.generation == current, self.fastStartUpgradePending,
-                  self.selectedQuality?.isHighestFastStart == true,
-                  let currentSource = self.source else { return }
-            self.fastStartUpgradeTask = nil
-            self.fastStartUpgradePending = false
-            guard currentSource.url != highest.url else { return }
-            let live = self.pendingSeek ?? self.player.currentTime().seconds
-            if live.isFinite && live > 0 {
-                self.resumeTime = live
-            }
-            self.installQualitySource(url: highest.url, syntheticMaster: nil, basedOn: currentSource, seamless: true)
         }
     }
 
@@ -504,56 +653,17 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
                     await self.webView.setAllMediaPlaybackSuspended(false)
                     primed = true
                 case "media":
-                    if let value, let (source, tracks, options, fixedVariants) = await self.makeSource(value),
+                    if let value, let (source, tracks, options, fixedVariants, lines) = await self.makeSource(value),
                        !Task.isCancelled, self.generation == current {
-                        PerfLog.logger.info("Playback resolved reused=\(reused) ms=\(PerfLog.elapsedMs(since: started)) attempt=\(attempt) subs=\(tracks.count) qualities=\(options.count)")
-                        self.timeout?.cancel()
-                        self.subtitleTracks = tracks
-                        self.rawVariants = fixedVariants
-                        self.qualityOptions = options
-                        let defaultChoice = options.first(where: { $0.isHighestFastStart })
-                            ?? options.first(where: { $0.url == source.url })
-                            ?? options.first
-                        self.selectedQuality = defaultChoice
-                        if self.excerptLength == nil, let firstTrack = tracks.first {
-                            self.selectSubtitleTrack(firstTrack)
-                        }
-                        self.webView.setAllMediaPlaybackSuspended(true, completionHandler: nil)
-                        if self.ownsWebView {
-                            self.unloadToBlank()
+                        PerfLog.logger.info("Playback resolved reused=\(reused) ms=\(PerfLog.elapsedMs(since: started)) attempt=\(attempt) subs=\(tracks.count) qualities=\(options.count) lines=\(lines.count)")
+                        if self.hasWebView {
+                            self.webView.setAllMediaPlaybackSuspended(true, completionHandler: nil)
+                            if self.ownsWebView {
+                                self.unloadToBlank()
+                            }
                         }
                         self.frames.removeAll()
-
-                        // 方案 1：默认「最高清」起播先用 480p（绝不进 240p）秒出首帧，播稳 3 秒后自动切回并锁定最高清
-                        var activeSource = source
-                        if self.excerptLength == nil,
-                           defaultChoice?.isHighestFastStart == true,
-                           let fastStart = Self.fastStartVariant(in: fixedVariants) {
-                            self.fastStartUpgradePending = true
-                            activeSource = FilmSource(
-                                url: fastStart.url,
-                                page: source.page,
-                                userAgent: source.userAgent,
-                                referrerPolicy: source.referrerPolicy,
-                                cors: source.cors,
-                                origins: source.origins.union([FilmSource.origin(fastStart.url)]),
-                                cookies: source.cookies,
-                                playlists: source.playlists.union([fastStart.url]),
-                                syntheticMasterPlaylist: nil
-                            )
-                        } else {
-                            self.fastStartUpgradePending = false
-                        }
-                        self.source = activeSource
-
-                        let needsRelay = self.renewals > 0 || self.isExternalOutputActive ||
-                            activeSource.syntheticMasterPlaylist != nil ||
-                            activeSource.url.pathExtension.lowercased() != "m3u8"
-                        if needsRelay {
-                            self.connectRelay(activeSource, preferLAN: self.isExternalOutputActive)
-                            return
-                        }
-                        self.installDirect(activeSource, resumeAt: self.resumeTime)
+                        self.activateResolvedMedia(source: source, tracks: tracks, options: options, fixedVariants: fixedVariants, lines: lines)
                         return
                     }
                 default: break
@@ -565,6 +675,106 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
             guard let self, !Task.isCancelled, self.active, self.generation == current, self.mode == .loading else { return }
             self.showError("暂未解析到直连视频流，可点下方切换网页播放器直接观看。")
         }
+    }
+
+    private func activateResolvedMedia(
+        source: FilmSource,
+        tracks: [SubtitleTrack],
+        options: [VideoQualityOption],
+        fixedVariants: [VideoQualityOption],
+        lines: [VideoSourceLine]
+    ) {
+        timeout?.cancel()
+        subtitleTracks = tracks
+        sourceLines = lines
+        selectedSourceLine = lines.first
+        rawVariants = fixedVariants
+        qualityOptions = options
+        // 多清晰度时默认启用「自动（自适应）」由 AVPlayer 根据实际吞吐升降档，同时保留手动选择固定 1080p/4K
+        let defaultChoice = options.first(where: { $0.isAuto })
+            ?? fixedVariants.first
+            ?? options.first(where: { $0.url == source.url })
+            ?? options.first
+        selectedQuality = defaultChoice
+        PlaybackDiag.log("ACTIVATE line=\(selectedSourceLine?.label ?? "-") q=\(defaultChoice?.label ?? "-") abr=\(source.syntheticMasterPlaylist != nil) variants=\(fixedVariants.count) lines=\(lines.count)")
+        if excerptLength == nil, let firstTrack = tracks.first {
+            selectSubtitleTrack(firstTrack)
+        }
+        self.source = source
+
+        let needsRelay = renewals > 0 || isExternalOutputActive ||
+            source.syntheticMasterPlaylist != nil ||
+            source.url.pathExtension.lowercased() != "m3u8"
+        if needsRelay {
+            connectRelay(source, preferLAN: isExternalOutputActive)
+            return
+        }
+        installDirect(source, resumeAt: resumeTime)
+    }
+
+    private func makeSource(from ssr: FilmSSRMedia) async -> (FilmSource, [SubtitleTrack], [VideoQualityOption], [VideoQualityOption], [VideoSourceLine])? {
+        guard !ssr.userAgent.isEmpty else { return nil }
+        func isSafeHTTPS(_ candidate: URL) -> Bool {
+            candidate.scheme?.lowercased() == "https" &&
+                candidate.user == nil &&
+                candidate.password == nil &&
+                !(candidate.host?.isEmpty ?? true)
+        }
+        let parsedLines: [VideoSourceLine] = ssr.sourceLines.compactMap { line in
+            guard !line.id.isEmpty, !line.label.isEmpty, isSafeHTTPS(line.url) else { return nil }
+            let variants: [VideoQualityOption] = line.variants.compactMap { v in
+                guard isSafeHTTPS(v.url) else { return nil }
+                let label = !v.label.isEmpty ? v.label : (v.height >= 2160 ? "4K (2160p)" : (v.height > 0 ? "\(v.height)p" : "默认"))
+                return VideoQualityOption(url: v.url, label: label, width: v.width, height: v.height, bandwidth: v.bandwidth)
+            }
+            return VideoSourceLine(id: line.id, label: line.label, url: variants.first?.url ?? line.url, variants: variants)
+        }
+        let fallbackVariants: [VideoQualityOption] = ssr.variants.compactMap { v in
+            guard isSafeHTTPS(v.url) else { return nil }
+            let label = !v.label.isEmpty ? v.label : (v.height >= 2160 ? "4K (2160p)" : (v.height > 0 ? "\(v.height)p" : "默认"))
+            return VideoQualityOption(url: v.url, label: label, width: v.width, height: v.height, bandwidth: v.bandwidth)
+        }
+        let fixedVariants = parsedLines.first?.variants.isEmpty == false ? (parsedLines.first?.variants ?? []) : fallbackVariants
+        let primaryURL = parsedLines.first?.url ?? fixedVariants.first?.url ?? ssr.url
+        guard isSafeHTTPS(primaryURL) else { return nil }
+
+        var origins = Set(ssr.origins.compactMap(URL.init(string:)).map(FilmSource.origin))
+            .union([FilmSource.origin(primaryURL), FilmSource.origin(ssr.url), FilmSource.origin(ssr.page)])
+        var playlists = Set(ssr.playlists)
+        playlists.insert(primaryURL)
+        for variant in fixedVariants {
+            origins.insert(FilmSource.origin(variant.url))
+            playlists.insert(variant.url)
+        }
+        for line in parsedLines {
+            origins.insert(FilmSource.origin(line.url))
+            playlists.insert(line.url)
+            for variant in line.variants {
+                origins.insert(FilmSource.origin(variant.url))
+                playlists.insert(variant.url)
+            }
+        }
+        let displayOptions = Self.buildQualityOptions(from: fixedVariants, fallbackURL: primaryURL)
+        let syntheticMaster = Self.buildSyntheticMasterPlaylist(for: fixedVariants)
+        let cookies = FilmSource.sessionCookies(await WKWebsiteDataStore.default().httpCookieStore.allCookies(), for: origins)
+        let result = FilmSource(
+            url: primaryURL,
+            page: ssr.page,
+            userAgent: ssr.userAgent,
+            referrerPolicy: ssr.policy ?? "strict-origin-when-cross-origin",
+            cors: ssr.cors ?? true,
+            origins: origins,
+            cookies: cookies,
+            playlists: playlists,
+            syntheticMasterPlaylist: syntheticMaster
+        )
+        guard result.permits(primaryURL) else { return nil }
+        let tracks: [SubtitleTrack] = ssr.subtitles.compactMap { sub in
+            guard isSafeHTTPS(sub.url) else { return nil }
+            let label = sub.label.isEmpty ? "字幕" : sub.label
+            return SubtitleTrack(url: sub.url, label: label, lang: sub.lang.isEmpty ? "zh" : sub.lang)
+        }
+        return (result, tracks, displayOptions, fixedVariants, parsedLines)
     }
 
     private func installDirect(_ source: FilmSource, resumeAt seconds: Double, seamless: Bool = false) {
@@ -582,26 +792,30 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         install(AVURLAsset(url: source.url, options: options), resumeAt: seconds, seamless: seamless)
     }
 
-    /// 选取 >=480p 且低于最高清的最低清晰度作为秒开档（典型为 480p，绝不回落 240p）。
-    private static func fastStartVariant(in fixedVariants: [VideoQualityOption]) -> VideoQualityOption? {
-        guard fixedVariants.count > 1, let highest = fixedVariants.first else { return nil }
-        return fixedVariants
-            .filter { $0.url != highest.url && $0.height >= 480 && ($0.height < highest.height || highest.height == 0) }
-            .min { lhs, rhs in
-                if lhs.height != rhs.height { return lhs.height < rhs.height }
-                return lhs.bandwidth < rhs.bandwidth
-            }
-    }
-
+    /// 按当前站点实测分片字节率校准各档位 BANDWIDTH（避免低估 1080p 码率导致 AVPlayer 误判带宽强行升档卡死）。
     private static func calibratedBandwidth(height: Int, rawBandwidth: Int) -> Int {
-        if height >= 2160 { return 4_500_000 }
-        if height >= 1440 { return 2_600_000 }
-        if height >= 1080 { return 1_400_000 }
-        if height >= 720 { return 850_000 }
-        if height >= 480 { return 450_000 }
-        if height >= 360 { return 300_000 }
-        if height > 0 { return 180_000 }
-        return rawBandwidth > 0 ? rawBandwidth : 700_000
+        let empirical: Int
+        if height >= 2160 {
+            empirical = 12_000_000
+        } else if height >= 1440 {
+            empirical = 8_000_000
+        } else if height >= 1080 {
+            empirical = 5_500_000
+        } else if height >= 720 {
+            empirical = 2_400_000
+        } else if height >= 480 {
+            empirical = 1_100_000
+        } else if height >= 360 {
+            empirical = 650_000
+        } else if height > 0 {
+            empirical = 380_000
+        } else {
+            empirical = 1_200_000
+        }
+        if rawBandwidth >= Int(Double(empirical) * 0.7) {
+            return rawBandwidth
+        }
+        return empirical
     }
 
     private static func buildSyntheticMasterPlaylist(for variants: [VideoQualityOption]) -> String? {
@@ -630,12 +844,8 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         return lines.joined(separator: "\n") + "\n"
     }
 
-    private func makeSource(_ value: [String: Any]) async -> (FilmSource, [SubtitleTrack], [VideoQualityOption], [VideoQualityOption])? {
-        guard let address = value["url"] as? String, let url = URL(string: address),
-              let document = value["page"] as? String, let page = URL(string: document),
-              let userAgent = value["userAgent"] as? String, !userAgent.isEmpty else { return nil }
-        let rawVariantDicts = value["variants"] as? [[String: Any]] ?? []
-        let fixedVariants: [VideoQualityOption] = rawVariantDicts.compactMap { item in
+    private static func parseVariants(_ dicts: [[String: Any]]) -> [VideoQualityOption] {
+        dicts.compactMap { item in
             guard let rawURL = item["url"] as? String,
                   let variantURL = URL(string: rawURL),
                   variantURL.scheme?.lowercased() == "https",
@@ -649,38 +859,67 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
                 ?? (height >= 2160 ? "4K (2160p)" : (height > 0 ? "\(height)p" : "默认"))
             return VideoQualityOption(url: variantURL, label: label, width: width, height: height, bandwidth: bandwidth)
         }
-        var origins = Set((value["origins"] as? [String] ?? []).compactMap(URL.init(string:)).map(FilmSource.origin))
-            .union([FilmSource.origin(url), FilmSource.origin(page)])
-        var playlists = Set((value["playlists"] as? [String] ?? []).compactMap(URL.init(string:)))
-        for variant in fixedVariants {
-            origins.insert(FilmSource.origin(variant.url))
-            playlists.insert(variant.url)
-        }
-        // 多清晰度时默认提供「最高清（480p 秒开升清）」+「自动（自适应）」+ 各手动固定清晰度
-        var displayOptions = fixedVariants
-        if fixedVariants.count > 1, let highest = fixedVariants.first {
-            let autoOption = VideoQualityOption(
-                url: url,
+    }
+
+    private static func buildQualityOptions(from fixedVariants: [VideoQualityOption], fallbackURL: URL) -> [VideoQualityOption] {
+        var displayOptions: [VideoQualityOption] = []
+        if fixedVariants.count > 1 {
+            displayOptions.append(VideoQualityOption(
+                url: fallbackURL,
                 label: "自动（自适应）",
                 width: 0,
                 height: 0,
                 bandwidth: 0,
                 isAuto: true
-            )
-            let highestOption = VideoQualityOption(
-                url: highest.url,
-                label: "最高清（480p 秒开升清）",
-                width: highest.width,
-                height: highest.height,
-                bandwidth: highest.bandwidth,
-                isHighestFastStart: true
-            )
-            displayOptions.insert(autoOption, at: 0)
-            displayOptions.insert(highestOption, at: 0)
+            ))
         }
-        let cookies = FilmSource.sessionCookies(await webView.configuration.websiteDataStore.httpCookieStore.allCookies(), for: origins)
+        displayOptions.append(contentsOf: fixedVariants)
+        return displayOptions
+    }
+
+    private func makeSource(_ value: [String: Any]) async -> (FilmSource, [SubtitleTrack], [VideoQualityOption], [VideoQualityOption], [VideoSourceLine])? {
+        guard let address = value["url"] as? String, let url = URL(string: address),
+              let document = value["page"] as? String, let page = URL(string: document),
+              let userAgent = value["userAgent"] as? String, !userAgent.isEmpty else { return nil }
+        let rawLineDicts = value["sourceLines"] as? [[String: Any]] ?? []
+        let parsedLines: [VideoSourceLine] = rawLineDicts.compactMap { item in
+            guard let id = item["id"] as? String, !id.isEmpty,
+                  let label = item["label"] as? String, !label.isEmpty,
+                  let rawURL = item["url"] as? String,
+                  let lineURL = URL(string: rawURL),
+                  lineURL.scheme?.lowercased() == "https",
+                  lineURL.user == nil,
+                  lineURL.password == nil,
+                  let lineHost = lineURL.host, !lineHost.isEmpty else { return nil }
+            let variants = Self.parseVariants(item["variants"] as? [[String: Any]] ?? [])
+            return VideoSourceLine(id: id, label: label, url: variants.first?.url ?? lineURL, variants: variants)
+        }
+        let fixedVariants = parsedLines.first?.variants.isEmpty == false
+            ? (parsedLines.first?.variants ?? [])
+            : Self.parseVariants(value["variants"] as? [[String: Any]] ?? [])
+        let primaryURL = parsedLines.first?.url ?? fixedVariants.first?.url ?? url
+        var origins = Set((value["origins"] as? [String] ?? []).compactMap(URL.init(string:)).map(FilmSource.origin))
+            .union([FilmSource.origin(primaryURL), FilmSource.origin(url), FilmSource.origin(page)])
+        var playlists = Set((value["playlists"] as? [String] ?? []).compactMap(URL.init(string:)))
+        playlists.insert(primaryURL)
+        for variant in fixedVariants {
+            origins.insert(FilmSource.origin(variant.url))
+            playlists.insert(variant.url)
+        }
+        for line in parsedLines {
+            origins.insert(FilmSource.origin(line.url))
+            playlists.insert(line.url)
+            for variant in line.variants {
+                origins.insert(FilmSource.origin(variant.url))
+                playlists.insert(variant.url)
+            }
+        }
+        // 多清晰度时默认提供「自动（自适应）」+ 各手动固定清晰度，并生成合成多码率 Master Playlist
+        let displayOptions = Self.buildQualityOptions(from: fixedVariants, fallbackURL: primaryURL)
+        let syntheticMaster = Self.buildSyntheticMasterPlaylist(for: fixedVariants)
+        let cookies = FilmSource.sessionCookies(await WKWebsiteDataStore.default().httpCookieStore.allCookies(), for: origins)
         let result = FilmSource(
-            url: fixedVariants.first?.url ?? url,
+            url: primaryURL,
             page: page,
             userAgent: userAgent,
             referrerPolicy: value["policy"] as? String ?? "strict-origin-when-cross-origin",
@@ -688,9 +927,9 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
             origins: origins,
             cookies: cookies,
             playlists: playlists,
-            syntheticMasterPlaylist: nil
+            syntheticMasterPlaylist: syntheticMaster
         )
-        guard result.permits(url) else { return nil }
+        guard result.permits(primaryURL) else { return nil }
         let rawSubs = value["subtitles"] as? [[String: Any]] ?? []
         let tracks: [SubtitleTrack] = rawSubs.compactMap { item in
             guard let rawURL = item["url"] as? String,
@@ -703,7 +942,7 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
             let lang = (item["lang"] as? String) ?? "zh"
             return SubtitleTrack(url: subURL, label: label, lang: lang)
         }
-        return (result, tracks, displayOptions, fixedVariants)
+        return (result, tracks, displayOptions, fixedVariants, parsedLines)
     }
 
     private func install(_ asset: AVURLAsset, resumeAt seconds: Double, seamless: Bool = false) {
@@ -723,8 +962,8 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
             item.forwardPlaybackEndTime = CMTime(seconds: excerptLength, preferredTimescale: 600)
             item.preferredForwardBufferDuration = 2
         } else {
-            // 海外高延迟 CDN 抖动大，适当加大前向缓冲窗口，平抑单分片拥塞导致的频繁起停
-            item.preferredForwardBufferDuration = 35
+            // 正常播放保持 35 秒前向缓冲平抑 CDN 抖动；仅在未缓冲 Seek 恢复期临时降为 3 秒
+            item.preferredForwardBufferDuration = Self.normalForwardBufferDuration
         }
         failureObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime,
                                                                    object: item, queue: .main) { [weak self] note in
@@ -743,18 +982,59 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
                 self.status = "播放完成"
             }
         }
+        accessLogObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemNewAccessLogEntry,
+                                                                   object: item, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.player.currentItem === item,
+                      let event = item.accessLog()?.events.last else { return }
+                let size = item.presentationSize
+                let res = size.width > 0 && size.height > 0 ? "\(Int(size.width))x\(Int(size.height))" : "-"
+                let indKbps = event.indicatedBitrate > 0 ? Int((event.indicatedBitrate / 1000).rounded()) : 0
+                let obsKbps = event.observedBitrate > 0 ? Int((event.observedBitrate / 1000).rounded()) : 0
+                let cur = item.currentTime().seconds
+                let safeCur = cur.isFinite ? cur : 0
+                let bufRem = max(0, self.bufferedEnd(for: item, at: safeCur) - safeCur)
+                PlaybackDiag.log("ABR_LOG res=\(res) ind=\(indKbps)k obs=\(obsKbps)k stalls=\(event.numberOfStalls) cur=\(String(format: "%.1f", safeCur)) bufRem=\(String(format: "%.1f", bufRem))")
+            }
+        }
+        sizeObservation = item.observe(\.presentationSize, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self, self.player.currentItem === item else { return }
+                let size = item.presentationSize
+                guard size.width > 0 && size.height > 0 else { return }
+                let res = "\(Int(size.width))x\(Int(size.height))"
+                guard res != self.lastLoggedResolution else { return }
+                self.lastLoggedResolution = res
+                let cur = item.currentTime().seconds
+                let safeCur = cur.isFinite ? cur : 0
+                let bufRem = max(0, self.bufferedEnd(for: item, at: safeCur) - safeCur)
+                PlaybackDiag.log("ABR_RES \(res) cur=\(String(format: "%.1f", safeCur)) bufRem=\(String(format: "%.1f", bufRem))")
+            }
+        }
+        bufferRangesObservation = item.observe(\.loadedTimeRanges, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                self?.evaluateSeekFastResume(for: item)
+            }
+        }
+        bufferEmptyObservation = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                self?.evaluateSeekFastResume(for: item)
+            }
+        }
+        bufferLikelyObservation = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                self?.evaluateSeekFastResume(for: item)
+            }
+        }
         itemObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor in
                 guard let self, self.active, self.player.currentItem === item else { return }
                 switch item.status {
                 case .readyToPlay:
+                    PlaybackDiag.log("ITEM_READY resume=\(Int(seconds))")
                     self.needsSiteConfirmation = false
                     self.mode = .native
-                    if seconds.isFinite && seconds > 0.5 {
-                        self.performSeek(to: seconds, restoring: true)
-                    } else {
-                        self.updateTimeline()
-                    }
+                    self.updateTimeline()
                     if self.wantsPlayback { self.player.play() }
                 case .failed: self.recover(item)
                 default: break
@@ -766,6 +1046,12 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
                 guard let self, self.player.currentItem === item else { return }
                 switch player.timeControlStatus {
                 case .playing:
+                    let cur = item.currentTime().seconds
+                    let safeCur = cur.isFinite ? cur : 0
+                    let bufEnd = self.bufferedEnd(for: item, at: safeCur)
+                    let size = item.presentationSize
+                    let res = size.width > 0 && size.height > 0 ? "\(Int(size.width))x\(Int(size.height))" : "-"
+                    PlaybackDiag.log("TC_PLAYING res=\(res) cur=\(String(format: "%.1f", safeCur)) buf=\(String(format: "%.1f", bufEnd)) bufRem=\(String(format: "%.1f", max(0, bufEnd - safeCur)))")
                     self.wantsPlayback = true
                     if self.playingSince == nil { self.playingSince = Date() }
                     self.timeout?.cancel()
@@ -774,31 +1060,49 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
                     self.ended = false
                     self.playing = true
                     self.hasPlayed = true
-                    self.scheduleFastStartUpgradeIfNeeded()
+                    self.restoreNormalForwardBuffer(on: item)
+                    self.scheduleSeekBitrateCapRelease(for: item)
+                    self.completeSeekDiagIfReady(item: item)
                 case .paused:
                     if self.usingSystemControls, item.status == .readyToPlay, self.playing {
                         self.wantsPlayback = false
                     }
+                    let cur = item.currentTime().seconds
+                    let safeCur = cur.isFinite ? cur : 0
+                    let bufRem = max(0, self.bufferedEnd(for: item, at: safeCur) - safeCur)
+                    PlaybackDiag.log("TC_PAUSED user=\(!self.wantsPlayback) cur=\(String(format: "%.1f", safeCur)) bufRem=\(String(format: "%.1f", bufRem))")
+                    self.restoreNormalForwardBuffer(on: item)
+                    self.seekBitrateReleaseTask?.cancel()
+                    self.seekBitrateReleaseTask = nil
                     self.playingSince = nil
                     self.buffering = false
-                    self.fastStartUpgradeTask?.cancel()
-                    self.fastStartUpgradeTask = nil
                     if !self.ended && (item.status == .readyToPlay || !self.wantsPlayback) {
                         self.status = "已暂停"
                     }
                     self.playing = false
                 case .waitingToPlayAtSpecifiedRate:
+                    let cur = item.currentTime().seconds
+                    let buf = cur.isFinite ? self.bufferedEnd(for: item, at: cur) : 0
+                    let contig = cur.isFinite ? self.contiguousBufferedSeconds(for: item, at: cur) : 0
+                    PlaybackDiag.log("TC_WAITING reason=\(player.reasonForWaitingToPlay?.rawValue ?? "-") cur=\(String(format: "%.1f", cur.isFinite ? cur : -1)) buf=\(String(format: "%.1f", buf)) contig=\(String(format: "%.1f", contig)) empty=\(item.isPlaybackBufferEmpty) likely=\(item.isPlaybackLikelyToKeepUp)")
+                    self.seekBitrateReleaseTask?.cancel()
+                    self.seekBitrateReleaseTask = nil
                     self.playingSince = nil
                     self.status = "正在缓冲"
                     self.buffering = self.wantsPlayback
                     self.ended = false
                     self.playing = self.wantsPlayback
+                    self.evaluateSeekFastResume(for: item)
                     self.armTimeout(for: item)
                 @unknown default: break
                 }
             }
         }
         player.replaceCurrentItem(with: item)
+        // 断点续播在 play() 之前立即 seek，避免 AVPlayer 先白拉 seg=0~3 再取消跳到目标分片
+        if seconds.isFinite && seconds > 0.5 {
+            performSeek(to: seconds, restoring: true, source: .restore)
+        }
         if wantsPlayback { player.play() }
         armTimeout(for: item)
     }
@@ -818,6 +1122,9 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         if timeline != next { timeline = next }
         refreshActiveSubtitle(at: safeNow)
         if pendingSeek == nil, now.isFinite, now > 0 { resumeTime = now }
+        if player.timeControlStatus == .playing {
+            completeSeekDiagIfReady(item: item)
+        }
         if let playingSince, Date().timeIntervalSince(playingSince) >= 30 {
             renewals = 0
             refreshedAfterDenial = false
@@ -825,18 +1132,144 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         }
     }
 
-    func seek(to seconds: Double) {
-        guard mode == .native, seconds.isFinite, timeline.canSeek else { return }
-        performSeek(to: min(timeline.end, max(timeline.start, seconds)))
+    private func isPositionBuffered(_ item: AVPlayerItem, at position: Double) -> Bool {
+        item.loadedTimeRanges.map(\.timeRangeValue).contains { range in
+            range.start.seconds <= position + 0.5 && range.end.seconds >= position + 2.0
+        }
     }
 
-    private func performSeek(to target: Double, restoring: Bool = false) {
+    private func completeSeekDiagIfReady(item: AVPlayerItem) {
+        guard let diag = activeSeekDiag, pendingSeek == nil, player.timeControlStatus == .playing else { return }
+        let cur = item.currentTime().seconds
+        guard cur.isFinite, abs(cur - diag.target) <= 4.0 else { return }
+        activeSeekDiag = nil
+        let size = item.presentationSize
+        let res = size.width > 0 && size.height > 0 ? "\(Int(size.width))x\(Int(size.height))" : "-"
+        let bufRem = max(0, bufferedEnd(for: item, at: cur) - cur)
+        PlaybackDiag.log("SEEK_PLAYING seq=\(diag.seq) src=\(diag.source.rawValue) cur=\(String(format: "%.1f", cur)) res=\(res) ms=\(PlaybackDiag.elapsedMs(since: diag.startedAt)) bufRem=\(String(format: "%.1f", bufRem))")
+    }
+
+    func seek(to seconds: Double, source: SeekSource = .other) {
+        guard mode == .native, seconds.isFinite, timeline.canSeek else { return }
+        let target = min(timeline.end, max(timeline.start, seconds))
+        if source == .skip, let item = player.currentItem, !isPositionBuffered(item, at: target) {
+            // 连续双击快进/快退：立即更新界面目标时间，180ms 内合并网络预热与 Seek，避免连点产生多次无效下载
+            resumeTime = target
+            pendingSeek = target
+            updateTimeline()
+            skipCoalesceTask?.cancel()
+            skipCoalesceTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(180))
+                guard let self, !Task.isCancelled else { return }
+                self.skipCoalesceTask = nil
+                self.performSeek(to: target, restoring: false, source: .skip)
+            }
+            return
+        }
+        skipCoalesceTask?.cancel()
+        skipCoalesceTask = nil
+        performSeek(to: target, restoring: false, source: source)
+    }
+
+    /// 严格计算覆盖当前播放位置的连续可播放缓冲时长（不含存在间隙的前方区间）。
+    private func contiguousBufferedSeconds(for item: AVPlayerItem, at position: Double) -> Double {
+        guard position.isFinite else { return 0 }
+        let coveringEnds = item.loadedTimeRanges.map(\.timeRangeValue).compactMap { range -> Double? in
+            let start = range.start.seconds
+            let end = range.end.seconds
+            guard start.isFinite, end.isFinite, start <= position + 0.15, end > position else { return nil }
+            return end
+        }
+        guard let maxEnd = coveringEnds.max() else { return 0 }
+        return max(0, maxEnd - position)
+    }
+
+    private func restoreNormalForwardBuffer(on item: AVPlayerItem?) {
+        activeSeekRecoverySeq = nil
+        seekCallbackCompletedSeq = nil
+        seekImmediatePlayTriggeredSeq = nil
+        guard let item else { return }
+        item.preferredForwardBufferDuration = excerptLength != nil ? 2 : Self.normalForwardBufferDuration
+    }
+
+    private func scheduleSeekBitrateCapRelease(for item: AVPlayerItem) {
+        guard selectedQuality?.isAuto == true, item.preferredPeakBitRate > 0 else { return }
+        seekBitrateReleaseTask?.cancel()
+        seekBitrateReleaseTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard let self, !Task.isCancelled, self.active, self.player.currentItem === item,
+                  self.player.timeControlStatus == .playing,
+                  self.selectedQuality?.isAuto == true else { return }
+            self.seekBitrateReleaseTask = nil
+            item.preferredPeakBitRate = 0
+            PlaybackDiag.log("ABR_CAP bps=0k reason=seek_release")
+        }
+    }
+
+    /// 当未缓冲 Seek 回调完成且覆盖当前位置的连续缓冲达到阈值时，主动调用一次 playImmediately 避免空等 35s 缓冲。
+    private func evaluateSeekFastResume(for item: AVPlayerItem) {
+        guard active, mode == .native, player.currentItem === item,
+              let seq = activeSeekRecoverySeq, seq == seekSequence,
+              seekCallbackCompletedSeq == seq,
+              seekImmediatePlayTriggeredSeq != seq,
+              wantsPlayback,
+              player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+              player.reasonForWaitingToPlay == .toMinimizeStalls,
+              !item.isPlaybackBufferEmpty,
+              let diag = activeSeekDiag else { return }
+        let cur = item.currentTime().seconds
+        guard cur.isFinite, abs(cur - diag.target) <= 4.0 else { return }
+        let contiguous = contiguousBufferedSeconds(for: item, at: cur)
+        guard contiguous >= Self.seekImmediatePlayMinBuffer else { return }
+        seekImmediatePlayTriggeredSeq = seq
+        restoreNormalForwardBuffer(on: item)
+        let targetRate = player.defaultRate > 0 ? player.defaultRate : 1.0
+        PlaybackDiag.log("SEEK_PLAY_IMMEDIATELY seq=\(seq) cur=\(String(format: "%.1f", cur)) contig=\(String(format: "%.1f", contiguous)) likely=\(item.isPlaybackLikelyToKeepUp) rate=\(targetRate)")
+        player.playImmediately(atRate: targetRate)
+    }
+
+    private func performSeek(to target: Double, restoring: Bool = false, source: SeekSource = .other) {
         guard let item = player.currentItem else { return }
         seekSequence += 1
         let request = seekSequence
+        let rawFrom = item.currentTime().seconds
+        let from = rawFrom.isFinite ? max(0, rawFrom) : timeline.elapsed
+        let alreadyBuffered = isPositionBuffered(item, at: target)
+        let startedAt = ContinuousClock.now
         resumeTime = target
         pendingSeek = target
         updateTimeline()
+        if !restoring {
+            activeSeekDiag = ActiveSeekDiag(
+                seq: request,
+                from: from,
+                target: target,
+                source: source,
+                startedAt: startedAt,
+                wasPlaying: wantsPlayback
+            )
+            let useFastSeekRecovery = !alreadyBuffered && excerptLength == nil && wantsPlayback
+            let useAuto480Recovery = useFastSeekRecovery && selectedQuality?.isAuto == true && abs(target - from) > 30
+            if useFastSeekRecovery {
+                activeSeekRecoverySeq = request
+                seekCallbackCompletedSeq = nil
+                seekImmediatePlayTriggeredSeq = nil
+                item.preferredForwardBufferDuration = Self.seekRecoveryForwardBufferDuration
+            } else {
+                restoreNormalForwardBuffer(on: item)
+            }
+            if useAuto480Recovery {
+                seekBitrateReleaseTask?.cancel()
+                seekBitrateReleaseTask = nil
+                item.preferredPeakBitRate = Self.autoSeekCap480BitRate
+                PlaybackDiag.log("ABR_CAP bps=\(Int(Self.autoSeekCap480BitRate / 1000))k reason=seek480")
+            }
+            PlaybackDiag.log("SEEK_START seq=\(request) src=\(source.rawValue) from=\(String(format: "%.1f", from)) target=\(String(format: "%.1f", target)) buffered=\(alreadyBuffered) wantsPlay=\(wantsPlayback) fast480=\(useAuto480Recovery)")
+            // 与 AVPlayer.seek 并行通知中继提前清理旧预取并预热新目标分片
+            if !alreadyBuffered {
+                relay?.prepareForSeek(to: target, sequence: request, preferFastStartVariant: useAuto480Recovery)
+            }
+        }
         let tolerance = CMTime(seconds: 1.0, preferredTimescale: 600)
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: tolerance,
                     toleranceAfter: tolerance) { [weak self] finished in
@@ -848,13 +1281,30 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
                 }
                 self.pendingSeek = nil
                 self.updateTimeline()
+                if !restoring {
+                    let cur = item.currentTime().seconds
+                    let safeCur = cur.isFinite ? cur : target
+                    let bufRem = max(0, self.bufferedEnd(for: item, at: safeCur) - safeCur)
+                    let contig = self.contiguousBufferedSeconds(for: item, at: safeCur)
+                    PlaybackDiag.log("SEEK_CB seq=\(request) finished=\(finished) ms=\(PlaybackDiag.elapsedMs(since: startedAt)) cur=\(String(format: "%.1f", safeCur)) bufRem=\(String(format: "%.1f", bufRem)) contig=\(String(format: "%.1f", contig)) empty=\(item.isPlaybackBufferEmpty) likely=\(item.isPlaybackLikelyToKeepUp)")
+                    if !self.wantsPlayback {
+                        self.activeSeekDiag = nil
+                        self.restoreNormalForwardBuffer(on: item)
+                    } else if finished {
+                        if self.activeSeekRecoverySeq == request {
+                            self.seekCallbackCompletedSeq = request
+                        }
+                        self.completeSeekDiagIfReady(item: item)
+                        self.evaluateSeekFastResume(for: item)
+                    }
+                }
             }
         }
     }
 
     func skip(_ offset: Int) {
         let current = player.currentTime().seconds
-        seek(to: (pendingSeek ?? (current.isFinite ? current : timeline.elapsed)) + Double(offset))
+        seek(to: (pendingSeek ?? (current.isFinite ? current : timeline.elapsed)) + Double(offset), source: .skip)
     }
 
     func togglePlayback() {
@@ -973,9 +1423,16 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
     }
 
     private func ensureLANRelayForExternalPlayback() {
-        guard active, mode != .webPlayer, let source, isExternalOutputActive else { return }
+        guard active, mode != .webPlayer, isExternalOutputActive else { return }
         let current = player.currentTime().seconds
         if current.isFinite && current > 0 { resumeTime = current }
+        if let offlineServer {
+            guard !usingLANRelay, let lanURL = offlineServer.entryURL(preferLAN: true), lanURL.host != "127.0.0.1" else { return }
+            usingLANRelay = true
+            install(AVURLAsset(url: lanURL), resumeAt: resumeTime, seamless: mode == .native)
+            return
+        }
+        guard let source else { return }
         if let relay {
             guard !usingLANRelay, let lanURL = relay.entryURL(preferLAN: true), lanURL.host != "127.0.0.1" else { return }
             usingLANRelay = true
@@ -992,10 +1449,10 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
             status = preferLAN ? "正在通过局域网代理准备投屏" : "正在使用站点会话连接片源"
         }
         resolving?.cancel()
-        let next = MediaSessionRelay(source: source)
+        let next = MediaSessionRelay(source: source, initialResumeSeconds: resumeTime)
         relay = next
         usingLANRelay = false
-        cookiesDidChange(in: webView.configuration.websiteDataStore.httpCookieStore)
+        cookiesDidChange(in: WKWebsiteDataStore.default().httpCookieStore)
         let current = generation
         resolving = Task { [weak self] in
             do {
@@ -1042,15 +1499,30 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
 
     private func detachItemObservers() {
         timeout?.cancel()
+        skipCoalesceTask?.cancel()
+        skipCoalesceTask = nil
+        seekBitrateReleaseTask?.cancel()
+        seekBitrateReleaseTask = nil
+        activeSeekDiag = nil
+        activeSeekRecoverySeq = nil
+        seekCallbackCompletedSeq = nil
+        seekImmediatePlayTriggeredSeq = nil
         seekSequence += 1
         pendingSeek = nil
         playingSince = nil
+        lastLoggedResolution = nil
         itemObservation = nil
+        bufferRangesObservation = nil
+        bufferEmptyObservation = nil
+        bufferLikelyObservation = nil
+        sizeObservation = nil
         playbackObservation = nil
         if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
         failureObserver = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil
+        if let accessLogObserver { NotificationCenter.default.removeObserver(accessLogObserver) }
+        accessLogObserver = nil
     }
 
     private func removeItem() {
@@ -1072,15 +1544,18 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         qualityOptions = []
         rawVariants = []
         selectedQuality = nil
+        sourceLines = []
+        selectedSourceLine = nil
         resolving?.cancel()
         resolving = nil
-        fastStartUpgradeTask?.cancel()
-        fastStartUpgradeTask = nil
-        fastStartUpgradePending = false
-        webView.setAllMediaPlaybackSuspended(true, completionHandler: nil)
+        if hasWebView {
+            webView.setAllMediaPlaybackSuspended(true, completionHandler: nil)
+        }
         removeItem()
         relay?.stop()
         relay = nil
+        offlineServer?.stop()
+        offlineServer = nil
         usingLANRelay = false
         source = nil
         frames.removeAll()
@@ -1095,7 +1570,7 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
 
     func stop() {
         active = false
-        webView.configuration.websiteDataStore.httpCookieStore.remove(self)
+        WKWebsiteDataStore.default().httpCookieStore.remove(self)
         if let timeObserver {
             player.removeTimeObserver(timeObserver)
             self.timeObserver = nil
@@ -1105,9 +1580,14 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         if let routeObserver { NotificationCenter.default.removeObserver(routeObserver) }
         routeObserver = nil
         reset()
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "filmFrame", contentWorld: .defaultClient)
-        if ownsWebView {
-            webView.stopLoading()
+        if hasWebView {
+            if filmFrameHandlerInstalled {
+                filmFrameHandlerInstalled = false
+                webView.configuration.userContentController.removeScriptMessageHandler(forName: "filmFrame", contentWorld: .defaultClient)
+            }
+            if ownsWebView {
+                webView.stopLoading()
+            }
         }
     }
 }

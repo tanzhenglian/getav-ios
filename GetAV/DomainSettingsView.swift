@@ -223,7 +223,6 @@ struct DomainSettingsView: View {
         .scrollContentBackground(.hidden)
         .navigationTitle("站点域名")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("添加自定义地址", systemImage: "plus") {

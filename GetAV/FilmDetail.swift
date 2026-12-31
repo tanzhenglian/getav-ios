@@ -9,6 +9,7 @@ struct FilmDetail: View {
 
     @StateObject private var page: Catalog
     @StateObject private var session: Playback
+    @ObservedObject private var offlineDownloads = OfflineDownloadManager.shared
     @EnvironmentObject private var library: FilmLibrary
     @EnvironmentObject private var previews: CardPreviewSelection
     @Environment(\.dismiss) private var dismiss
@@ -21,6 +22,10 @@ struct FilmDetail: View {
     @State private var confirmingSite = false
     @State private var showingDetailSite = false
     @State private var titleExpanded = false
+    @State private var playbackStarted = false
+    @State private var showingQualityPicker = false
+    @State private var showingOfflineActions = false
+    @State private var downloadNotice: String?
 
     private var film: Film {
         var result = original
@@ -75,18 +80,33 @@ struct FilmDetail: View {
                     .accessibilityHidden(true)
             }
         }
-        .background { SystemFullscreen(player: session.player, subtitleText: session.activeSubtitleText, isPresented: $immersive) }
+        .background {
+            SystemFullscreen(
+                film: film,
+                session: session,
+                rate: $rate,
+                isPresented: $immersive,
+                onConfirmSite: { confirmingSite = true }
+            )
+        }
         .toolbar(.hidden, for: .navigationBar)
-        .toolbar(.hidden, for: .tabBar)
         .onAppear {
             previews.active.removeAll()
             page.activate()
-            session.start(at: library.resumeTime(for: film), rate: rate, volume: 1.0)
+            startPlaybackIfReady()
+        }
+        .onChange(of: page.detailFastFetchResolved) { _, resolved in
+            if resolved {
+                startPlaybackIfReady()
+            }
         }
         .onDisappear {
             saveProgress()
             page.deactivate()
-            if !immersive { session.stop() }
+            if !immersive {
+                session.stop()
+                playbackStarted = false
+            }
         }
         .onChange(of: immersive) { _, value in session.usingSystemControls = value }
         .onChange(of: session.mode) { _, mode in
@@ -139,7 +159,34 @@ struct FilmDetail: View {
         .animation(.easeInOut(duration: 0.2), value: showingDetailSite)
         .animation(.easeInOut(duration: 0.2), value: confirmingSite)
         .sheet(isPresented: $jumpOpen) {
-            JumpToTimeSheet(timeline: session.timeline, seek: session.seek)
+            JumpToTimeSheet(timeline: session.timeline, seek: { session.seek(to: $0, source: .jump) })
+        }
+        .alert("无法离线缓存", isPresented: Binding(
+            get: { downloadNotice != nil },
+            set: { if !$0 { downloadNotice = nil } }
+        )) {
+            Button("知道了", role: .cancel) { downloadNotice = nil }
+        } message: {
+            Text(downloadNotice ?? "")
+        }
+    }
+
+    private var availableDownloadVariants: [VideoQualityOption] {
+        let fromSession = session.downloadableVariants
+        if !fromSession.isEmpty { return fromSession }
+        if let ssr = page.metadata?.media {
+            return OfflineDownloadManager.selectableVariants(from: ssr)
+        }
+        return []
+    }
+
+    private func beginOfflineDownload(variant: VideoQualityOption) {
+        if let ctx = session.activeDownloadContext {
+            offlineDownloads.startDownload(film: film, variant: variant, source: ctx.source, subtitle: ctx.subtitle)
+        } else if let ssr = page.metadata?.media {
+            offlineDownloads.startDownload(film: film, variant: variant, ssrMedia: ssr)
+        } else {
+            downloadNotice = "片源仍在加载中，请稍候开始播放后再点离线缓存。"
         }
     }
 
@@ -169,6 +216,7 @@ struct FilmDetail: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    offlineCacheButton
                     Button { library.toggle(film) } label: {
                         Label(library.contains(film) ? "已收藏" : "收藏",
                               systemImage: library.contains(film) ? "heart.fill" : "heart")
@@ -232,6 +280,92 @@ struct FilmDetail: View {
             .frame(maxWidth: .infinity)
         }
         .refreshable { await page.refreshAndWait() }
+    }
+
+    @ViewBuilder
+    private var offlineCacheButton: some View {
+        if let rec = offlineDownloads.record(for: film) {
+            Button {
+                showingOfflineActions = true
+            } label: {
+                switch rec.status {
+                case .completed:
+                    Label("已离线 · \(rec.qualityLabel)", systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.green)
+                case .downloading:
+                    Label("缓存 \(Int((rec.progress * 100).rounded()))%", systemImage: "arrow.down.circle.fill")
+                        .font(.subheadline.monospacedDigit().weight(.medium))
+                        .foregroundStyle(rose)
+                case .paused:
+                    Label("已暂停 \(Int((rec.progress * 100).rounded()))%", systemImage: "pause.circle")
+                        .font(.subheadline.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.orange)
+                case .failed:
+                    Label("缓存失败", systemImage: "exclamationmark.circle")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.red)
+                }
+            }
+            .buttonStyle(.glass)
+            .controlSize(.small)
+            .popover(isPresented: $showingOfflineActions, arrowEdge: .top) {
+                CompactOfflineActionsPopover(
+                    record: rec,
+                    onPause: {
+                        showingOfflineActions = false
+                        offlineDownloads.pause(filmKey: rec.id)
+                    },
+                    onResume: {
+                        showingOfflineActions = false
+                        offlineDownloads.resume(filmKey: rec.id)
+                    },
+                    onDelete: {
+                        showingOfflineActions = false
+                        offlineDownloads.delete(filmKey: rec.id)
+                    }
+                )
+            }
+        } else {
+            Button {
+                if availableDownloadVariants.isEmpty {
+                    downloadNotice = "正在读取清晰度，请稍候重试。"
+                } else {
+                    showingQualityPicker = true
+                }
+            } label: {
+                Label("离线缓存", systemImage: "arrow.down.circle")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+            }
+            .buttonStyle(.glass)
+            .controlSize(.small)
+            .popover(isPresented: $showingQualityPicker, arrowEdge: .top) {
+                CompactOfflineQualityPopover(variants: availableDownloadVariants) { variant in
+                    showingQualityPicker = false
+                    beginOfflineDownload(variant: variant)
+                }
+            }
+        }
+    }
+
+    private func startPlaybackIfReady() {
+        guard !playbackStarted else { return }
+        let resume = library.resumeTime(for: film)
+        if let offline = offlineDownloads.completedRecord(for: film.libraryKey) {
+            playbackStarted = true
+            session.startWithOfflineRecord(offline, at: resume, rate: rate, volume: 1.0)
+            return
+        }
+        guard page.detailFastFetchResolved else { return }
+        playbackStarted = true
+        if page.isRateLimited {
+            session.failRateLimited("当前 IP 已被站点临时限制，请切换网络或代理节点后重试")
+        } else if let ssrMedia = page.metadata?.media {
+            session.startWithSSRMedia(ssrMedia, at: resume, rate: rate, volume: 1.0)
+        } else {
+            session.start(at: resume, rate: rate, volume: 1.0)
+        }
     }
 
     private func saveProgress() {

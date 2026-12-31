@@ -10,6 +10,7 @@
 		100000010000000000000001 /* Catalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000010000000000000001 /* Catalog.swift */; };
 		100000220000000000000001 /* ActorsDirectoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000220000000000000001 /* ActorsDirectoryView.swift */; };
 		100000230000000000000001 /* FilmListingFilters.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000230000000000000001 /* FilmListingFilters.swift */; };
+		100000240000000000000001 /* OfflineDownloadManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000240000000000000001 /* OfflineDownloadManager.swift */; };
 		100000020000000000000001 /* DomainProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000020000000000000001 /* DomainProbe.swift */; };
 		100000030000000000000001 /* DomainSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000030000000000000001 /* DomainSettingsView.swift */; };
 		100000040000000000000001 /* FilmDetail.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000040000000000000001 /* FilmDetail.swift */; };
@@ -36,6 +37,7 @@
 		200000010000000000000001 /* Catalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Catalog.swift; sourceTree = "<group>"; };
 		200000220000000000000001 /* ActorsDirectoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActorsDirectoryView.swift; sourceTree = "<group>"; };
 		200000230000000000000001 /* FilmListingFilters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilmListingFilters.swift; sourceTree = "<group>"; };
+		200000240000000000000001 /* OfflineDownloadManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfflineDownloadManager.swift; sourceTree = "<group>"; };
 		200000020000000000000001 /* DomainProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DomainProbe.swift; sourceTree = "<group>"; };
 		200000030000000000000001 /* DomainSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DomainSettingsView.swift; sourceTree = "<group>"; };
 		200000040000000000000001 /* FilmDetail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilmDetail.swift; sourceTree = "<group>"; };
@@ -73,6 +75,7 @@
 			children = (
 				200000220000000000000001 /* ActorsDirectoryView.swift */,
 				200000230000000000000001 /* FilmListingFilters.swift */,
+				200000240000000000000001 /* OfflineDownloadManager.swift */,
 				200000180000000000000001 /* Assets.xcassets */,
 				200000190000000000000001 /* Catalog.js */,
 				200000010000000000000001 /* Catalog.swift */,
@@ -176,6 +179,7 @@
 			files = (
 				100000220000000000000001 /* ActorsDirectoryView.swift in Sources */,
 				100000230000000000000001 /* FilmListingFilters.swift in Sources */,
+				100000240000000000000001 /* OfflineDownloadManager.swift in Sources */,
 				100000010000000000000001 /* Catalog.swift in Sources */,
 				100000020000000000000001 /* DomainProbe.swift in Sources */,
 				100000030000000000000001 /* DomainSettingsView.swift in Sources */,

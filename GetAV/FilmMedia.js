@@ -132,8 +132,191 @@
       .slice(0, 8);
   }
 
-  function pickManifest(records, direct, allowTiming) {
+  function sourceFamily(rawType) {
+    const t = String(rawType || "").trim().toLowerCase();
+    if (/cn|sub|中字|字幕/.test(t)) return "cn";
+    if (/^(?:uc|u(?:$|[_-])|cracked)/.test(t) || /uc|cracked|無碼|无码/.test(t)) return "uc";
+    return "raw";
+  }
+
+  function resolutionFromType(rawType) {
+    const t = String(rawType || "").trim().toLowerCase();
+    if (t.includes("4k") || t.includes("2160")) return {width: 3840, height: 2160, bandwidth: 4500000, label: "4K (2160p)"};
+    if (t.includes("1440") || t.includes("2k")) return {width: 2560, height: 1440, bandwidth: 2600000, label: "1440p"};
+    if (t.includes("1080") || t.includes("fhd")) return {width: 1920, height: 1080, bandwidth: 1400000, label: "1080p"};
+    if (t.includes("720") || /(?:^|[_-])hd(?:$|[_-])/.test(t)) return {width: 1280, height: 720, bandwidth: 850000, label: "720p"};
+    if (t.includes("480") || /(?:^|[_-])sd(?:$|[_-])/.test(t)) return {width: 854, height: 480, bandwidth: 450000, label: "480p"};
+    if (t.includes("360")) return {width: 640, height: 360, bandwidth: 300000, label: "360p"};
+    if (t.includes("240")) return {width: 426, height: 240, bandwidth: 180000, label: "240p"};
+    return {width: 0, height: 0, bandwidth: 0, label: "默认"};
+  }
+
+  function extractJsonArrayAt(text, openBracketIndex, rscEscaped) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = openBracketIndex; i < text.length; i++) {
+      const ch = text[i];
+      if (rscEscaped) {
+        if (inString) {
+          if (text.startsWith('\\\\\\"', i)) {
+            i += 2;
+            continue;
+          }
+          if (text.startsWith("\\\\", i)) {
+            i += 1;
+            continue;
+          }
+          if (text.startsWith('\\"', i)) {
+            inString = false;
+            i += 1;
+            continue;
+          }
+          if (ch === '"') return null;
+          continue;
+        }
+        if (text.startsWith('\\"', i)) {
+          inString = true;
+          i += 1;
+          continue;
+        }
+        if (ch === '"') return null;
+        if (ch === "[") {
+          depth++;
+        } else if (ch === "]") {
+          depth--;
+          if (depth === 0) return text.slice(openBracketIndex, i + 1);
+        }
+        continue;
+      }
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "[") {
+        depth++;
+      } else if (ch === "]") {
+        depth--;
+        if (depth === 0) return text.slice(openBracketIndex, i + 1);
+      }
+    }
+    return null;
+  }
+
+  function parseVideoSourcesFromScripts() {
+    const scripts = [...document.querySelectorAll("script")];
+    for (const s of scripts) {
+      const content = s.textContent || "";
+      if (!content.includes("videoSources")) continue;
+      // 支持 Next.js RSC 转义串（\"videoSources\":[...]）与普通 JSON（"videoSources":[...]）
+      const escapedIdx = content.indexOf('\\"videoSources\\":[');
+      if (escapedIdx >= 0) {
+        const start = content.indexOf("[", escapedIdx);
+        const slice = extractJsonArrayAt(content, start, true);
+        if (slice) {
+          try {
+            const decoded = JSON.parse('"' + slice + '"');
+            const parsed = JSON.parse(decoded);
+            if (Array.isArray(parsed) && parsed.length) return parsed;
+          } catch {}
+        }
+      }
+      const rawIdx = content.indexOf('"videoSources":[');
+      if (rawIdx >= 0) {
+        const start = content.indexOf("[", rawIdx);
+        const slice = extractJsonArrayAt(content, start, false);
+        if (slice) {
+          try {
+            const parsed = JSON.parse(slice);
+            if (Array.isArray(parsed) && parsed.length) return parsed;
+          } catch {}
+        }
+      }
+    }
+    return [];
+  }
+
+  function extractStructuredSourceLines(observedRecords) {
+    const rawSources = parseVideoSourcesFromScripts();
+    if (!rawSources.length) return [];
+
+    // 合并已观测到的更精确清晰度元数据（如 width/height/bandwidth）
+    const observedVariantByUrl = new Map();
+    for (const rec of observedRecords || []) {
+      for (const v of rec?.variants || []) {
+        const vu = mediaURL(v?.url);
+        if (vu && !observedVariantByUrl.has(vu)) observedVariantByUrl.set(vu, v);
+      }
+    }
+
+    const families = new Map();
+    for (const item of rawSources) {
+      if (!item || typeof item !== "object") continue;
+      if (String(item.source || "").toLowerCase() === "streamtape") continue;
+      const u = mediaURL(item.url);
+      if (!u) continue;
+      const fam = sourceFamily(item.type);
+      if (!families.has(fam)) families.set(fam, []);
+      families.get(fam).push({url: u, type: String(item.type || ""), priority: Number(item.priority || 0)});
+    }
+
+    const orderPriority = {cracked: 0, "4k": 1, original: 2, subtitle: 3};
+    const groups = [];
+    for (const [fam, list] of families.entries()) {
+      const byKey = new Map();
+      for (const entry of list) {
+        const inferred = resolutionFromType(entry.type);
+        const obs = observedVariantByUrl.get(entry.url);
+        const width = Number(obs?.width || inferred.width || 0);
+        const height = Number(obs?.height || inferred.height || 0);
+        const bandwidth = Number(obs?.bandwidth || inferred.bandwidth || 0);
+        const label = height >= 2160
+          ? "4K (2160p)"
+          : (height > 0 ? `${height}p` : inferred.label);
+        const key = height > 0 ? `h:${height}` : `u:${entry.url}`;
+        const existing = byKey.get(key);
+        if (!existing || entry.priority > existing._priority || bandwidth > existing.bandwidth) {
+          byKey.set(key, {url: entry.url, label, width, height, bandwidth, _priority: entry.priority});
+        }
+      }
+      const variants = [...byKey.values()]
+        .sort((a, b) => (b.height - a.height) || (b.bandwidth - a.bandwidth))
+        .map(({url, label, width, height, bandwidth}) => ({url, label, width, height, bandwidth}));
+      if (!variants.length) continue;
+
+      const has4K = variants.some(v => v.height >= 2160);
+      let id = "original";
+      let label = "原版";
+      if (fam === "uc") {
+        id = "cracked";
+        label = "无码";
+      } else if (fam === "cn") {
+        id = "subtitle";
+        label = "中字";
+      } else if (has4K) {
+        id = "4k";
+        label = "4K 原版";
+      }
+      groups.push({id, label, url: variants[0].url, variants});
+    }
+
+    return groups.sort((a, b) => (orderPriority[a.id] ?? 99) - (orderPriority[b.id] ?? 99));
+  }
+
+  function pickManifest(records, direct, allowTiming, rawDirect) {
     const entries = records.filter(r => r && mediaURL(r.url));
+    if (rawDirect && /^blob:/i.test(rawDirect)) {
+      const blobMatch = entries.find(r => r.blobUrl === rawDirect);
+      if (blobMatch) return blobMatch;
+    }
     const matches = direct ? entries.filter(r => r.url === direct || r.requested === direct) : [];
     const exact = matches.find(r => r.body || r.typed) || matches[0];
     if (exact) return exact;
@@ -193,11 +376,12 @@
     }
     if (main?.mediaKeys || main?.webkitKeys) return {kind: "protected"};
 
-    const direct = main && [
+    const rawDirect = main && [
       main.currentSrc,
       ...[...main.querySelectorAll("source[src]")].filter(s => !s.type || main.canPlayType(s.type)).map(s => s.src),
       main.src
-    ].map(mediaURL).find(Boolean);
+    ].find(Boolean) || "";
+    const direct = mediaURL(rawDirect);
 
     const observed = performance.getEntriesByType("resource").filter(e =>
       ["fetch", "xmlhttprequest", "video", "other"].includes(e.initiatorType) && !(e.responseStatus >= 400)
@@ -212,7 +396,40 @@
         candidates.push({url: u, requested: u, typed: false, body: false});
       }
     }
-    const manifest = pickManifest(candidates, direct, !!main);
+
+    const structuredLines = extractStructuredSourceLines(candidates);
+    if (structuredLines.length > 0) {
+      const primary = structuredLines[0];
+      const playlists = new Set();
+      const origins = new Set([new URL(primary.url).origin]);
+      for (const line of structuredLines) {
+        playlists.add(line.url);
+        origins.add(new URL(line.url).origin);
+        for (const v of line.variants) {
+          playlists.add(v.url);
+          origins.add(new URL(v.url).origin);
+        }
+      }
+      for (const e of observed) {
+        const u = mediaURL(e.name);
+        if (u && /\.(?:m3u8|m4s|mp4|ts|aac|vtt)$/i.test(new URL(u).pathname)) origins.add(new URL(u).origin);
+      }
+      return {
+        kind: "media",
+        url: primary.url,
+        page: location.href,
+        userAgent: navigator.userAgent,
+        policy: document.querySelector('meta[name="referrer"]')?.content || "strict-origin-when-cross-origin",
+        cors: true,
+        origins: [...origins],
+        playlists: [...playlists],
+        subtitles: collectSubtitles(main),
+        variants: primary.variants,
+        sourceLines: structuredLines
+      };
+    }
+
+    const manifest = pickManifest(candidates, direct, !!main, rawDirect);
     const chosen = direct && direct !== manifest?.requested && direct !== manifest?.url ? null : manifest;
     if (chosen?.protected) return {kind: "protected"};
 
@@ -270,7 +487,8 @@
         origins: [...origins],
         playlists: [...playlists],
         subtitles: collectSubtitles(main),
-        variants
+        variants,
+        sourceLines: []
       };
     }
 

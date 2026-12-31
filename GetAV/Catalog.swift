@@ -102,12 +102,47 @@ struct NavigationGroup: Codable, Hashable, Identifiable, Sendable {
     var id: String { name }
 }
 
+struct FilmSSRVariant: Decodable, Sendable, Equatable {
+    let url: URL
+    let label: String
+    let width: Int
+    let height: Int
+    let bandwidth: Int
+}
+
+struct FilmSSRSourceLine: Decodable, Sendable, Equatable {
+    let id: String
+    let label: String
+    let url: URL
+    let variants: [FilmSSRVariant]
+}
+
+struct FilmSSRSubtitle: Decodable, Sendable, Equatable {
+    let url: URL
+    let label: String
+    let lang: String
+}
+
+struct FilmSSRMedia: Decodable, Sendable, Equatable {
+    let url: URL
+    let page: URL
+    let userAgent: String
+    let policy: String?
+    let cors: Bool?
+    let origins: [String]
+    let playlists: [URL]
+    let subtitles: [FilmSSRSubtitle]
+    let variants: [FilmSSRVariant]
+    let sourceLines: [FilmSSRSourceLine]
+}
+
 struct FilmMetadata: Decodable, Sendable {
     let title: String?
     let cover: URL?
     let actors: [CatalogLink]
     let tags: [CatalogLink]
     let hasRelatedSection: Bool
+    let media: FilmSSRMedia?
 }
 
 enum CatalogPage: String, Hashable, Sendable {
@@ -240,6 +275,9 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
     @Published private(set) var pendingHomeNewCount = 0
     @Published private(set) var metadata: FilmMetadata?
     @Published private(set) var finishedReadingRelated = false
+    /// 详情页首次单请求 SSR 是否已出结果（成功带出 media、命中限流、或确认需回退 WebView）。
+    @Published private(set) var detailFastFetchResolved = false
+    @Published private(set) var isRateLimited = false
     @Published private(set) var directory: [CatalogLink] = []
     @Published private(set) var navigationGroups: [NavigationGroup] = []
     @Published private(set) var controls: ListingControls?
@@ -799,6 +837,8 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
         clickedMore = false
         if !preserveDetail {
             metadata = nil
+            detailFastFetchResolved = false
+            isRateLimited = false
         }
         finishedReadingRelated = false
         gateRect = nil
@@ -879,6 +919,7 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
 
     private func startDetailFastFetch(url: URL, cachePolicy: URLRequest.CachePolicy) {
         guard SiteFetcher.shared.isAvailable else {
+            detailFastFetchResolved = true
             loadWithRules(URLRequest(url: url, cachePolicy: cachePolicy))
             return
         }
@@ -897,6 +938,8 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
                let decoded = await Self.decode(fetched.raw),
                !Task.isCancelled, self.pageGeneration == generation {
                 if decoded.listing.ipBanned == true {
+                    self.isRateLimited = true
+                    self.detailFastFetchResolved = true
                     self.failed("当前 IP 已被站点临时限制，请切换网络或代理节点后重试")
                     return
                 }
@@ -907,18 +950,21 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
                         cover: detail.cover,
                         actors: detail.actors.filter { Site.allows($0.url) },
                         tags: detail.tags.filter { Site.allows($0.url) },
-                        hasRelatedSection: detail.hasRelatedSection
+                        hasRelatedSection: detail.hasRelatedSection,
+                        media: detail.media
                     )
                     let related = Self.mergeDuplicates(decoded.films)
                     if !related.isEmpty {
                         self.films = related
-                        HomeCovers.shared.prefetch(films: related, limit: 6, scope: self.prefetchScope)
-                        self.enrichRelatedCoversIfNeeded(related)
+                        // 首播期间延迟 1.2s 再拉取相关推荐封面，让首屏视频 manifest 与首片独占 CDN 带宽
+                        let deferMs = detail.media != nil ? 1200 : 0
+                        self.enrichRelatedCoversIfNeeded(related, delayMs: deferMs)
                     }
                     self.state = .ready
                     self.resetRecovery()
-                    PerfLog.logger.info("Catalog detail transport=fetch ms=\(PerfLog.elapsedMs(since: started)) actors=\(detail.actors.count) tags=\(detail.tags.count) related=\(related.count)")
-                    if !related.isEmpty {
+                    self.detailFastFetchResolved = true
+                    PerfLog.logger.info("Catalog detail transport=fetch ms=\(PerfLog.elapsedMs(since: started)) actors=\(detail.actors.count) tags=\(detail.tags.count) related=\(related.count) hasMedia=\(detail.media != nil)")
+                    if !related.isEmpty || !detail.hasRelatedSection {
                         self.finishedReadingRelated = true
                         return
                     }
@@ -927,16 +973,82 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
                 }
             }
             guard !Task.isCancelled, self.pageGeneration == generation else { return }
+            self.detailFastFetchResolved = true
             PerfLog.logger.info("Catalog detail transport=fetch-fallback ms=\(PerfLog.elapsedMs(since: started))")
             self.loadWithRules(URLRequest(url: url, cachePolicy: cachePolicy))
         }
     }
 
-    /// GetAV 详情页的「相似推荐」部分卡片仅含标题和链接，后台通过同源 fetch 补齐封面图。
-    private func enrichRelatedCoversIfNeeded(_ related: [Film]) {
-        guard page == .detail, SiteFetcher.shared.isAvailable else { return }
-        let targets = Array(related.filter { $0.cover == nil && !attemptedEnrichKeys.contains($0.libraryKey) }.prefix(8))
-        guard !targets.isEmpty, enrichRelatedTask == nil else { return }
+    private struct RelatedCardsResponse: Decodable, Sendable {
+        struct Movie: Decodable, Sendable {
+            let id: String
+            let title: String?
+            let img: String?
+            let localImg: String?
+            let durationFormatted: String?
+            let durationSeconds: Double?
+            let previewVideoUrl: String?
+            let localM3u8PathUc: String?
+            let localM3u8Path4k: String?
+            let subtitleLanguages: [String]?
+        }
+
+        let success: Bool?
+        let movies: [Movie]?
+    }
+
+    private static func resolveRelatedStaticURL(_ raw: String?) -> URL? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.localizedCaseInsensitiveContains("placeholder.") else { return nil }
+        if trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://") {
+            return URL(string: trimmed)
+        }
+        if trimmed.hasPrefix("/") {
+            return URL(string: "https://static.worldstatic.com" + trimmed)
+        }
+        return nil
+    }
+
+    private static func formatRelatedDuration(formatted: String?, seconds: Double?) -> String? {
+        if let formatted, !formatted.isEmpty {
+            var clean = formatted.replacingOccurrences(of: #"\.\d+$"#, with: "", options: .regularExpression)
+            if clean.hasPrefix("0"), clean.count >= 8, clean[clean.index(after: clean.startIndex)] != ":" {
+                clean.removeFirst()
+            }
+            if !clean.isEmpty { return clean }
+        }
+        guard let seconds, seconds.isFinite, seconds > 0 else { return nil }
+        let total = Int(seconds.rounded())
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+    }
+
+    /// GetAV 详情页的「相似推荐」在 SSR 中仅含番号链接，通过单次批量接口 `/api/recommendations/cards` 一次性补齐全部封面、标题、时长与角标。
+    private func enrichRelatedCoversIfNeeded(_ related: [Film], delayMs: Int = 0) {
+        guard page == .detail else { return }
+        let targets = Array(related.filter { $0.cover == nil && !attemptedEnrichKeys.contains($0.libraryKey) }.prefix(24))
+        guard !targets.isEmpty, enrichRelatedTask == nil else {
+            if delayMs == 0 {
+                HomeCovers.shared.prefetch(films: related, limit: 6, scope: prefetchScope)
+            }
+            return
+        }
+        let codes = targets.map(\.code)
+        var parts = URLComponents()
+        parts.scheme = "https"
+        parts.host = Site.activeHost
+        parts.path = "/api/recommendations/cards"
+        parts.queryItems = [
+            URLQueryItem(name: "ids", value: codes.joined(separator: ",")),
+            URLQueryItem(name: "locale", value: "zh")
+        ]
+        guard let cardsURL = parts.url else { return }
+        for target in targets {
+            attemptedEnrichKeys.insert(target.libraryKey)
+        }
         let generation = pageGeneration
         enrichRelatedTask = Task { [weak self] in
             defer {
@@ -944,31 +1056,62 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
                     self.enrichRelatedTask = nil
                 }
             }
-            for target in targets {
-                guard let self, !Task.isCancelled, self.pageGeneration == generation else { return }
-                self.attemptedEnrichKeys.insert(target.libraryKey)
-                guard let fetched = await SiteFetcher.shared.fetchAndExtract(url: target.url, mode: CatalogPage.detail.rawValue),
-                      !Task.isCancelled, self.pageGeneration == generation,
-                      let decoded = await Self.decode(fetched.raw) else { continue }
-                if decoded.listing.ipBanned == true {
-                    break
+            if delayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+            }
+            guard let self, !Task.isCancelled, self.pageGeneration == generation else { return }
+            let outcome = await SiteFetcher.shared.fetchJSON(
+                url: cardsURL,
+                preferredWebView: self.hasWebView ? self.webView : nil,
+                timeoutSeconds: 10
+            )
+            guard !Task.isCancelled, self.pageGeneration == generation else { return }
+            guard case .data(let data) = outcome,
+                  let response = try? JSONDecoder().decode(RelatedCardsResponse.self, from: data),
+                  let movies = response.movies, !movies.isEmpty else { return }
+
+            var cardByKey: [String: RelatedCardsResponse.Movie] = [:]
+            for movie in movies {
+                cardByKey[movie.id.lowercased()] = movie
+            }
+
+            var updated = self.films
+            var enrichedBatch: [Film] = []
+            var changed = false
+            for idx in updated.indices {
+                let key = updated[idx].libraryKey
+                guard let movie = cardByKey[key] else { continue }
+                let cover = Self.resolveRelatedStaticURL(movie.localImg) ?? Self.resolveRelatedStaticURL(movie.img)
+                let preview = Self.resolveRelatedStaticURL(movie.previewVideoUrl)
+                let duration = Self.formatRelatedDuration(formatted: movie.durationFormatted, seconds: movie.durationSeconds)
+                var badges: [String] = []
+                if movie.localM3u8Path4k != nil { badges.append("4K") }
+                if movie.localM3u8PathUc != nil || (movie.previewVideoUrl?.localizedCaseInsensitiveContains("-uc_") == true) {
+                    badges.append("无码")
                 }
-                guard let meta = decoded.listing.detail else { continue }
-                var enriched = target
-                if let title = meta.title, !title.isEmpty { enriched.title = title }
-                if let cover = meta.cover { enriched.cover = cover }
-                if enriched != target {
-                    var updated = self.films
-                    var changed = false
-                    for idx in updated.indices where updated[idx].libraryKey == target.libraryKey {
-                        if updated[idx].merge(from: enriched) { changed = true }
+                if movie.subtitleLanguages?.contains(where: { $0.lowercased().hasPrefix("zh") }) == true {
+                    badges.append("字幕")
+                }
+                let newer = Film(
+                    url: updated[idx].url,
+                    title: movie.title ?? updated[idx].title,
+                    badges: badges,
+                    cover: cover,
+                    preview: preview,
+                    duration: duration,
+                    group: updated[idx].group
+                )
+                if updated[idx].merge(from: newer, replaceCover: true) {
+                    changed = true
+                    if updated[idx].cover != nil {
+                        enrichedBatch.append(updated[idx])
                     }
-                    if changed {
-                        self.films = updated
-                        if enriched.cover != nil {
-                            HomeCovers.shared.prefetch(films: [enriched], limit: 1, scope: "\(self.prefetchScope).enrich")
-                        }
-                    }
+                }
+            }
+            if changed {
+                self.films = updated
+                if !enrichedBatch.isEmpty {
+                    HomeCovers.shared.prefetch(films: enrichedBatch, limit: 12, scope: "\(self.prefetchScope).enrich")
                 }
             }
         }
@@ -1617,7 +1760,8 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
                                                      cover: detail.cover,
                                                      actors: detail.actors.filter { Site.allows($0.url) },
                                                      tags: detail.tags.filter { Site.allows($0.url) },
-                                                     hasRelatedSection: detail.hasRelatedSection)
+                                                     hasRelatedSection: detail.hasRelatedSection,
+                                                     media: detail.media ?? self.metadata?.media)
                         let incomingRelated = Self.mergeDuplicates(films)
                         let existingByKey = Dictionary(uniqueKeysWithValues: self.films.map { ($0.libraryKey, $0) })
                         let related = incomingRelated.map { fresh -> Film in
@@ -1917,6 +2061,19 @@ final class Catalog: WebSession, ObservableObject, WKScriptMessageHandler {
             guard !children.isEmpty || directURL != nil else { return nil }
             return NavigationGroup(name: name, url: children.isEmpty ? directURL : nil, children: children)
         }
+    }
+
+    /// 单请求 SSR 读取影片详情片源（供观看记录等入口发起离线缓存前弹出清晰度选择，不创建 WebView）。
+    static func fetchSSRMedia(for filmURL: URL) async -> FilmSSRMedia? {
+        guard SiteFetcher.shared.isAvailable else { return nil }
+        let targetURL = Site.rewritingToActiveHost(filmURL)
+        guard let fetched = await SiteFetcher.shared.fetchAndExtract(url: targetURL, mode: CatalogPage.detail.rawValue),
+              let decoded = await Self.decode(fetched.raw),
+              decoded.listing.ipBanned != true,
+              decoded.listing.gate != true else {
+            return nil
+        }
+        return decoded.listing.detail?.media
     }
 
     nonisolated private static func decode(_ raw: String) async -> DecodedListing? {

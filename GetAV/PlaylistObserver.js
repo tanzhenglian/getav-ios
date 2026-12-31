@@ -48,7 +48,7 @@
     return [...byKey.values()].sort((a, b) => (b.height - a.height) || (b.bandwidth - a.bandwidth));
   }
 
-  function remember(url, requested, type, prefix, extraVariants) {
+  function remember(url, requested, type, prefix, extraVariants, blobUrl) {
     url = webURL(url);
     if (!url) return;
     const text = (prefix || "").replace(/^\uFEFF/, "");
@@ -95,7 +95,8 @@
     manifests.set(url, {url, requested: webURL(requested, document.baseURI) || previous?.requested || url,
       body: hlsBody || !!previous?.body, typed: isHLS(type) || !!previous?.typed,
       protected: !!previous?.protected || /^#EXT-X-(?:SESSION-)?KEY:.*(?:skd:\/\/|KEYFORMAT="(?!identity")[^"]+")/im.test(text),
-      children: [...children], mediaOrigins: [...mediaOrigins], variants});
+      children: [...children], mediaOrigins: [...mediaOrigins], variants,
+      blobUrl: blobUrl || previous?.blobUrl || ""});
   }
 
   function eligible(url, type, size) {
@@ -198,7 +199,7 @@
               const best = variants[0];
               const isProtected = /^#EXT-X-(?:SESSION-)?KEY:.*(?:skd:\/\/|KEYFORMAT="(?!identity")[^"]+")/im.test(text);
               const marker = isProtected ? "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,KEYFORMAT=\"com.apple.streamingkeydelivery\"\n" : "#EXTM3U\n";
-              remember(best.url, best.url, "application/vnd.apple.mpegurl", marker, variants);
+              remember(best.url, best.url, "application/vnd.apple.mpegurl", marker, variants, blobURL);
             }).catch(() => {});
           }
         }

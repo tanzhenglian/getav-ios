@@ -21,6 +21,7 @@ struct InlinePlayerStage: View {
     let film: Film
     @ObservedObject var session: Playback
     let immersive: Bool
+    var isFullscreen: Bool = false
     @Binding var rate: Double
     let onBack: () -> Void
     let onFullscreen: () -> Void
@@ -34,15 +35,25 @@ struct InlinePlayerStage: View {
     @State private var skipFeedbackTask: Task<Void, Never>?
     @State private var boostingSpeed = false
     @State private var longPressTask: Task<Void, Never>?
+    @State private var bottomBarHeight: CGFloat = 0
 
     private var canSeek: Bool { session.mode == .native && session.timeline.canSeek }
     private var showOverlay: Bool {
         controlsVisible || !session.playing || session.mode != .native || scrub != nil
     }
+    private var subtitleBottomPadding: CGFloat {
+        if showOverlay {
+            let barHeight = bottomBarHeight > 0 ? bottomBarHeight : (isFullscreen ? 76 : 72)
+            return barHeight + (isFullscreen ? 8 : 6)
+        }
+        return isFullscreen ? 16 : 12
+    }
+    private var subtitleHorizontalPadding: CGFloat {
+        isFullscreen ? 24 : 16
+    }
 
     var body: some View {
         ZStack {
-            Color.black
             if session.mode == .webPlayer {
                 SiteView(webView: session.webView)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -76,10 +87,6 @@ struct InlinePlayerStage: View {
                     Spacer()
                 }
             } else {
-                // 保持 AVPlayerLayer 在非全屏态全程常驻挂载，防止 AirPlay 握手中断。
-                if !immersive {
-                    VideoLayer(player: session.player)
-                }
                 if session.mode == .native {
                     if session.externalPlaybackActive {
                         externalPlaybackView
@@ -95,17 +102,20 @@ struct InlinePlayerStage: View {
 
                 if session.mode == .native, !session.externalPlaybackActive, let subtitle = session.activeSubtitleText {
                     VStack {
-                        Spacer()
+                        Spacer(minLength: 0)
                         Text(subtitle)
-                            .font(.subheadline.weight(.medium))
+                            .font(isFullscreen ? .system(size: 18, weight: .medium) : .footnote.weight(.medium))
+                            .lineSpacing(2)
                             .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, isFullscreen ? 12 : 8)
+                            .padding(.vertical, isFullscreen ? 5 : 4)
                             .background(.black.opacity(0.68), in: .rect(cornerRadius: 6))
-                            .padding(.horizontal, 18)
-                            .padding(.bottom, showOverlay ? 68 : 14)
+                            .padding(.horizontal, subtitleHorizontalPadding)
+                            .padding(.bottom, subtitleBottomPadding)
                     }
+                    .animation(.easeInOut(duration: 0.2), value: showOverlay)
                     .allowsHitTesting(false)
                 }
 
@@ -191,12 +201,22 @@ struct InlinePlayerStage: View {
                 if showOverlay {
                     overlayControls
                         .transition(.opacity)
-                } else if session.mode == .native {
+                } else if !isFullscreen && session.mode == .native {
                     collapsedProgressBar
                 }
             }
         }
-        .clipped()
+        .background {
+            ZStack {
+                Color.black
+                // 保持 AVPlayerLayer 在非全屏态全程常驻挂载，防止 AirPlay 握手中断；全屏态由自定义全屏宿主独占渲染层并铺满整屏。
+                if session.mode != .webPlayer && (isFullscreen || !immersive) {
+                    VideoLayer(player: session.player)
+                }
+            }
+            .ignoresSafeArea(isFullscreen ? .all : [])
+        }
+        .modifier(InlineClipModifier(clipped: !isFullscreen))
         .foregroundStyle(.white)
         .accessibilityElement(children: .contain)
         .overlay {
@@ -205,6 +225,11 @@ struct InlinePlayerStage: View {
                 .accessibilityIdentifier("playbackStatus")
                 .accessibilityLabel(session.status)
                 .allowsHitTesting(false)
+        }
+        .onAppear {
+            if isFullscreen && session.playing {
+                scheduleAutoHide()
+            }
         }
         .onChange(of: session.playing) { _, playing in
             if playing { scheduleAutoHide() } else { cancelAutoHide(); controlsVisible = true }
@@ -271,6 +296,7 @@ struct InlinePlayerStage: View {
                         .frame(height: 92)
                 }
             }
+            .ignoresSafeArea(isFullscreen ? .all : [])
             .allowsHitTesting(false)
 
             VStack(spacing: 0) {
@@ -292,10 +318,18 @@ struct InlinePlayerStage: View {
                     .font(.headline.weight(.semibold))
                     .frame(width: 36, height: 36)
                     .background(.black.opacity(0.35), in: .circle)
-                    .contentShape(.circle)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(.rect)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("返回")
+            .accessibilityLabel(isFullscreen ? "退出全屏" : "返回")
+
+            if isFullscreen {
+                Text(film.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .foregroundStyle(.white.opacity(0.92))
+            }
 
             Spacer()
 
@@ -333,33 +367,6 @@ struct InlinePlayerStage: View {
                     }
                 }
 
-                if !session.subtitleTracks.isEmpty {
-                    Menu {
-                        Button {
-                            session.selectSubtitleTrack(nil)
-                        } label: {
-                            if session.selectedSubtitleTrack == nil {
-                                Label("关闭字幕", systemImage: "checkmark")
-                            } else {
-                                Text("关闭字幕")
-                            }
-                        }
-                        ForEach(session.subtitleTracks) { track in
-                            Button {
-                                session.selectSubtitleTrack(track)
-                            } label: {
-                                if session.selectedSubtitleTrack?.id == track.id {
-                                    Label(track.label, systemImage: "checkmark")
-                                } else {
-                                    Text(track.label)
-                                }
-                            }
-                        }
-                    } label: {
-                        Label("字幕（\(session.selectedSubtitleTrack?.label ?? "已关闭")）", systemImage: "captions.bubble")
-                    }
-                }
-
                 Button("跳至指定时间", systemImage: "clock", action: onShowJump)
                     .disabled(!canSeek)
                 Button("切换网页播放器", systemImage: "globe", action: session.switchToWebPlayer)
@@ -374,8 +381,8 @@ struct InlinePlayerStage: View {
             .buttonStyle(.plain)
             .accessibilityLabel("播放选项")
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 10)
+        .padding(.horizontal, isFullscreen ? 20 : 14)
+        .padding(.top, isFullscreen ? 14 : 10)
     }
 
     private var centerControls: some View {
@@ -432,7 +439,7 @@ struct InlinePlayerStage: View {
         let time = session.timeline
         let shown = scrub ?? time.elapsed
         let upper = max(time.end, time.start + 0.01)
-        return VStack(spacing: 6) {
+        return VStack(spacing: 2) {
             Slider(
                 value: Binding(
                     get: { min(max(time.start, scrub ?? time.elapsed), upper) },
@@ -444,7 +451,7 @@ struct InlinePlayerStage: View {
                         cancelAutoHide()
                     } else {
                         if let target = scrub {
-                            session.seek(to: target)
+                            session.seek(to: target, source: .slider)
                             scrub = nil
                         }
                         scheduleAutoHide()
@@ -495,7 +502,7 @@ struct InlinePlayerStage: View {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
                             .background(.black.opacity(0.42), in: .rect(cornerRadius: 6))
-                            .frame(minWidth: 44, minHeight: 44)
+                            .frame(minWidth: 40, minHeight: 36)
                             .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
@@ -503,17 +510,22 @@ struct InlinePlayerStage: View {
                 }
 
                 Button(action: onFullscreen) {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    Image(systemName: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                         .font(.subheadline.weight(.semibold))
-                        .frame(width: 36, height: 36)
+                        .frame(width: 44, height: 36)
                         .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("横屏全屏播放")
+                .accessibilityLabel(isFullscreen ? "退出横屏全屏" : "横屏全屏播放")
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 10)
+        .padding(.horizontal, isFullscreen ? 20 : 14)
+        .padding(.bottom, isFullscreen ? 8 : 6)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            if height > 0 {
+                bottomBarHeight = height
+            }
+        }
     }
 
     private var collapsedProgressBar: some View {
@@ -579,6 +591,19 @@ struct InlinePlayerStage: View {
     private func cancelAutoHide() {
         hideControlsTask?.cancel()
         hideControlsTask = nil
+    }
+}
+
+private struct InlineClipModifier: ViewModifier {
+    let clipped: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if clipped {
+            content.clipped()
+        } else {
+            content
+        }
     }
 }
 

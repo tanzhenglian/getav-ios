@@ -653,18 +653,209 @@
       null;
     const recognized = !!(actors.size || tags.size || items.size || filmHeading ||
       root.querySelector("video, iframe, media-player, [data-media-player], .vds-video-layout, #player, [data-player], .plyr"));
+    const ssrMedia = (() => {
+      try {
+        const mediaURL = value => {
+          if (!value) return "";
+          try {
+            const u = new URL(value, loc.href);
+            if (!/^https?:$/.test(u.protocol) || u.username || u.password ||
+                /(?:^|[/.\-_])(preview|trailer|thumbnail|ads?|preroll|vast|banner|promo)(?:[/.\-_]|$)/i.test(u.pathname) ||
+                /(?:doubleclick|googlesyndication|exoclick|juicyads|trafficjunky|camsk5|stripchat|chaturbate)/i.test(u.hostname)) {
+              return "";
+            }
+            return u.href;
+          } catch { return ""; }
+        };
+        const sourceFamily = rawType => {
+          const t = String(rawType || "").trim().toLowerCase();
+          if (/cn|sub|中字|字幕/.test(t)) return "cn";
+          if (/^(?:uc|u(?:$|[_-])|cracked)/.test(t) || /uc|cracked|無碼|无码/.test(t)) return "uc";
+          return "raw";
+        };
+        const resolutionFromType = rawType => {
+          const t = String(rawType || "").trim().toLowerCase();
+          if (t.includes("4k") || t.includes("2160")) return {width: 3840, height: 2160, bandwidth: 4500000, label: "4K (2160p)"};
+          if (t.includes("1440") || t.includes("2k")) return {width: 2560, height: 1440, bandwidth: 2600000, label: "1440p"};
+          if (t.includes("1080") || t.includes("fhd")) return {width: 1920, height: 1080, bandwidth: 1400000, label: "1080p"};
+          if (t.includes("720") || /(?:^|[_-])hd(?:$|[_-])/.test(t)) return {width: 1280, height: 720, bandwidth: 850000, label: "720p"};
+          if (t.includes("480") || /(?:^|[_-])sd(?:$|[_-])/.test(t)) return {width: 854, height: 480, bandwidth: 450000, label: "480p"};
+          if (t.includes("360")) return {width: 640, height: 360, bandwidth: 300000, label: "360p"};
+          if (t.includes("240")) return {width: 426, height: 240, bandwidth: 180000, label: "240p"};
+          return {width: 0, height: 0, bandwidth: 0, label: "默认"};
+        };
+        const extractJsonArrayAt = (text, openIdx, rscEscaped) => {
+          let depth = 0, inString = false, escaped = false;
+          for (let i = openIdx; i < text.length; i++) {
+            const ch = text[i];
+            if (rscEscaped) {
+              if (inString) {
+                if (text.startsWith('\\\\\\"', i)) { i += 2; continue; }
+                if (text.startsWith("\\\\", i)) { i += 1; continue; }
+                if (text.startsWith('\\"', i)) { inString = false; i += 1; continue; }
+                if (ch === '"') return null;
+                continue;
+              }
+              if (text.startsWith('\\"', i)) { inString = true; i += 1; continue; }
+              if (ch === '"') return null;
+              if (ch === "[") depth++;
+              else if (ch === "]") { depth--; if (depth === 0) return text.slice(openIdx, i + 1); }
+              continue;
+            }
+            if (inString) {
+              if (escaped) escaped = false;
+              else if (ch === "\\") escaped = true;
+              else if (ch === '"') inString = false;
+              continue;
+            }
+            if (ch === '"') inString = true;
+            else if (ch === "[") depth++;
+            else if (ch === "]") { depth--; if (depth === 0) return text.slice(openIdx, i + 1); }
+          }
+          return null;
+        };
+        const scripts = [...d.querySelectorAll("script")];
+        let rawSources = [];
+        for (const s of scripts) {
+          const content = s.textContent || "";
+          if (!content.includes("videoSources")) continue;
+          const escIdx = content.indexOf('\\"videoSources\\":[');
+          if (escIdx >= 0) {
+            const slice = extractJsonArrayAt(content, content.indexOf("[", escIdx), true);
+            if (slice) {
+              try {
+                const parsed = JSON.parse(JSON.parse('"' + slice + '"'));
+                if (Array.isArray(parsed) && parsed.length) { rawSources = parsed; break; }
+              } catch {}
+            }
+          }
+          const rawIdx = content.indexOf('"videoSources":[');
+          if (rawIdx >= 0) {
+            const slice = extractJsonArrayAt(content, content.indexOf("[", rawIdx), false);
+            if (slice) {
+              try {
+                const parsed = JSON.parse(slice);
+                if (Array.isArray(parsed) && parsed.length) { rawSources = parsed; break; }
+              } catch {}
+            }
+          }
+        }
+        if (!rawSources.length) return null;
+
+        const families = new Map();
+        for (const item of rawSources) {
+          if (!item || typeof item !== "object") continue;
+          if (String(item.source || "").toLowerCase() === "streamtape") continue;
+          const u = mediaURL(item.url);
+          if (!u) continue;
+          const fam = sourceFamily(item.type);
+          if (!families.has(fam)) families.set(fam, []);
+          families.get(fam).push({url: u, type: String(item.type || ""), priority: Number(item.priority || 0)});
+        }
+        const orderPriority = {cracked: 0, "4k": 1, original: 2, subtitle: 3};
+        const sourceLines = [];
+        for (const [fam, list] of families.entries()) {
+          const byKey = new Map();
+          for (const entry of list) {
+            const info = resolutionFromType(entry.type);
+            const key = info.height > 0 ? `h:${info.height}` : `u:${entry.url}`;
+            const prev = byKey.get(key);
+            if (!prev || entry.priority > prev._priority || info.bandwidth > prev.bandwidth) {
+              byKey.set(key, {
+                url: entry.url,
+                label: info.label,
+                width: info.width,
+                height: info.height,
+                bandwidth: info.bandwidth,
+                _priority: entry.priority
+              });
+            }
+          }
+          const variants = [...byKey.values()]
+            .sort((a, b) => (b.height - a.height) || (b.bandwidth - a.bandwidth))
+            .map(({url: u, label: lbl, width, height, bandwidth}) => ({url: u, label: lbl, width, height, bandwidth}));
+          if (!variants.length) continue;
+          const has4K = variants.some(v => v.height >= 2160);
+          let id = "original", label = "原版";
+          if (fam === "uc") { id = "cracked"; label = "无码"; }
+          else if (fam === "cn") { id = "subtitle"; label = "中字"; }
+          else if (has4K) { id = "4k"; label = "4K 原版"; }
+          sourceLines.push({id, label, url: variants[0].url, variants});
+        }
+        sourceLines.sort((a, b) => (orderPriority[a.id] ?? 99) - (orderPriority[b.id] ?? 99));
+        if (!sourceLines.length) return null;
+
+        const subPriority = track => {
+          const u = (track.url || "").toLowerCase();
+          const lang = (track.lang || "").toLowerCase();
+          if (/\/refined\/zh\.vtt(?:\?|$)/.test(u)) return 100;
+          if (/\/refined\/zh[-_]?tw\.vtt(?:\?|$)/.test(u)) return 90;
+          if (/\/refined\/[^/]+\.vtt(?:\?|$)/.test(u)) return 80;
+          if (/\/zh\.vtt(?:\?|$)/.test(u) || lang === "zh" || lang === "zh-cn" || lang === "zh-hans") return 60;
+          if (/\/zh[-_]?tw\.vtt(?:\?|$)/.test(u) || lang === "zh-hant" || lang === "zh-tw") return 50;
+          return 10;
+        };
+        const subByUrl = new Map();
+        const addSub = (rawUrl, label, lang) => {
+          const u = mediaURL(rawUrl);
+          if (!u || subByUrl.has(u)) return;
+          const lower = u.toLowerCase();
+          const detectedLang = lang || (/\/zh[-_]?tw\.vtt/.test(lower) ? "zh-Hant" : /\/zh\.vtt/.test(lower) ? "zh" : "und");
+          const detectedLabel = /\/refined\/zh\.vtt/.test(lower)
+            ? "AI 精校中字"
+            : /\/refined\/zh[-_]?tw\.vtt/.test(lower)
+              ? "AI 精校繁中"
+              : (label || (detectedLang.startsWith("zh") ? "中文字幕" : "字幕"));
+          subByUrl.set(u, {url: u, label: detectedLabel, lang: detectedLang});
+        };
+        for (const t of d.querySelectorAll("track[src]")) {
+          addSub(t.getAttribute("src"), t.getAttribute("label") || "", t.getAttribute("srclang") || "");
+        }
+        const allScriptText = scripts.map(s => s.textContent || "").join("\n");
+        const vttMatches = allScriptText.match(/https?:\/\/[^"'\\\s]+\.vtt(?:\?[^"'\\\s]*)?/gi) || [];
+        for (const raw of vttMatches) addSub(raw, "", "");
+        const subtitles = [...subByUrl.values()].sort((a, b) => subPriority(b) - subPriority(a)).slice(0, 8);
+
+        const primary = sourceLines[0];
+        const origins = new Set([new URL(primary.url).origin]);
+        const playlists = new Set();
+        for (const line of sourceLines) {
+          playlists.add(line.url);
+          origins.add(new URL(line.url).origin);
+          for (const v of line.variants) {
+            playlists.add(v.url);
+            origins.add(new URL(v.url).origin);
+          }
+        }
+        return {
+          url: primary.url,
+          page: loc.href,
+          userAgent: navigator.userAgent,
+          policy: d.querySelector('meta[name="referrer"]')?.content || "strict-origin-when-cross-origin",
+          cors: true,
+          origins: [...origins],
+          playlists: [...playlists],
+          subtitles,
+          variants: primary.variants,
+          sourceLines
+        };
+      } catch {
+        return null;
+      }
+    })();
     if (!isInert && recognized && ![...items.values()].some(f => !!f.cover)) {
       const target = relatedDetails || root.lastElementChild;
       try { target?.scrollIntoView({block: "start"}); } catch {}
     }
     return JSON.stringify({
       films: [...items.values()],
-      detail: recognized ? {
+      detail: (recognized || !!ssrMedia) ? {
         title,
         cover: ogImage,
         actors: [...actors.values()],
         tags: [...tags.values()],
-        hasRelatedSection: items.size > 0 || !!relatedDetails || headings.some(h => /相似|相关|推荐|猜你喜欢|related|similar/i.test(compact(h.textContent)))
+        hasRelatedSection: items.size > 0 || !!relatedDetails || headings.some(h => /相似|相关|推荐|猜你喜欢|related|similar/i.test(compact(h.textContent))),
+        media: ssrMedia
       } : null
     });
   }

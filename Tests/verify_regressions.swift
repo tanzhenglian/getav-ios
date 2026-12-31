@@ -574,7 +574,94 @@ func runSuite() async {
     ) as! String
     precondition(banInspectKind == "ipBanned", "Expected FilmMedia ipBanned, got: \(banInspectKind)")
 
-    print("[PASS] GetAV Catalog.js, FilmMedia.js, Actors & Listing Filters regression suite (all 15 groups, incl. production Swift models)")
+    // 16. FilmMedia.js RSC videoSources extraction (uncensored default priority) + Blob URL exact match
+    let ucWebView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
+    let ucHTML = """
+    <html><body>
+      <media-player><video playsinline></video></media-player>
+      <script>
+        self.__next_f = self.__next_f || [];
+        self.__next_f.push([1, "1:[\\"$\\",\\"div\\",null,{\\"movie\\":{\\"videoSources\\":[{\\"id\\":\\"1\\",\\"source\\":\\"tiktok\\",\\"type\\":\\"raw_1080p\\",\\"url\\":\\"https://static.worldstatic.com/cdn/assets/deliveries/v2/raw1080/index.txt?t=a\\\\u0026e=1\\",\\"priority\\":25},{\\"id\\":\\"2\\",\\"source\\":\\"tiktok\\",\\"type\\":\\"raw_4k\\",\\"url\\":\\"https://static.worldstatic.com/cdn/assets/deliveries/v2/raw4k/index.txt?t=b\\\\u0026e=1\\",\\"priority\\":50},{\\"id\\":\\"3\\",\\"source\\":\\"tiktok\\",\\"type\\":\\"uc-u_480p\\",\\"url\\":\\"https://static.worldstatic.com/cdn/assets/deliveries/v2/uc480/index.txt?t=c\\\\u0026e=1\\",\\"priority\\":40},{\\"id\\":\\"4\\",\\"source\\":\\"tiktok\\",\\"type\\":\\"uc-u_1080p\\",\\"url\\":\\"https://static.worldstatic.com/cdn/assets/deliveries/v2/uc1080/index.txt?t=d\\\\u0026e=1\\",\\"priority\\":45},{\\"id\\":\\"5\\",\\"source\\":\\"tiktok\\",\\"type\\":\\"cn_720p\\",\\"url\\":\\"https://static.worldstatic.com/cdn/assets/deliveries/v2/cn720/index.txt?t=e\\\\u0026e=1\\",\\"priority\\":30},{\\"id\\":\\"6\\",\\"source\\":\\"streamtape\\",\\"type\\":\\"raw_1080p\\",\\"url\\":\\"https://streamtape.com/e/xyz\\",\\"priority\\":10}]}}]"]);
+      </script>
+    </body></html>
+    """
+    ucWebView.loadHTMLString(ucHTML, baseURL: URL(string: "https://getav.live/zh/videos/nhdtc-003"))
+    try? await Task.sleep(for: .milliseconds(350))
+    _ = try! await ucWebView.callAsyncJavaScript("\(filmMediaJS)\nreturn true;", arguments: [:], in: nil, contentWorld: .defaultClient)
+    let ucInspect = try! await ucWebView.callAsyncJavaScript(
+        "return window.missavFilm.inspect([], 'passive');",
+        arguments: [:],
+        in: nil,
+        contentWorld: .defaultClient
+    ) as! [String: Any]
+    precondition((ucInspect["kind"] as? String) == "media", "Expected media from RSC videoSources: \(ucInspect)")
+    precondition((ucInspect["url"] as? String) == "https://static.worldstatic.com/cdn/assets/deliveries/v2/uc1080/index.txt?t=d&e=1",
+                 "Uncensored 1080p with unescaped & must be default primary URL, got: \(ucInspect["url"] ?? "nil")")
+    let lines = ucInspect["sourceLines"] as? [[String: Any]] ?? []
+    let lineIDs = lines.compactMap { $0["id"] as? String }
+    let lineLabels = lines.compactMap { $0["label"] as? String }
+    precondition(lineIDs == ["cracked", "4k", "subtitle"], "Expected [cracked, 4k, subtitle], got: \(lineIDs)")
+    precondition(lineLabels == ["无码", "4K 原版", "中字"], "Expected [无码, 4K 原版, 中字], got: \(lineLabels)")
+    let ucVariants = (lines[0]["variants"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }
+    precondition(ucVariants == ["1080p", "480p"], "Expected uc variants [1080p, 480p], got: \(ucVariants)")
+
+    // 16b. Blob URL exact matching when videoSources is absent (first Blob assigned to <video> must win over second Blob created later)
+    let multiBlobWebView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
+    multiBlobWebView.loadHTMLString("<html><body><div data-media-player><video playsinline></video></div></body></html>", baseURL: URL(string: "https://getav.live/zh/videos/legacy-001"))
+    try? await Task.sleep(for: .milliseconds(350))
+    _ = try! await multiBlobWebView.callAsyncJavaScript("\(playlistObserverJS)\nreturn true;", arguments: [:], in: nil, contentWorld: .page)
+    _ = try! await multiBlobWebView.callAsyncJavaScript("\(filmMediaJS)\nreturn true;", arguments: [:], in: nil, contentWorld: .defaultClient)
+    _ = try! await multiBlobWebView.callAsyncJavaScript(
+        """
+        const ucM3U8 = '#EXTM3U\\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\\nhttps://static.worldstatic.com/uc/1080/index.txt';
+        const rawM3U8 = '#EXTM3U\\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\\nhttps://static.worldstatic.com/raw/1080/index.txt';
+        const ucBlob = URL.createObjectURL(new Blob([ucM3U8], {type: 'application/x-mpegurl'}));
+        URL.createObjectURL(new Blob([rawM3U8], {type: 'application/x-mpegurl'}));
+        document.querySelector('video').src = ucBlob;
+        await new Promise(r => setTimeout(r, 80));
+        return true;
+        """,
+        arguments: [:],
+        in: nil,
+        contentWorld: .page
+    )
+    let multiBlobRecords = try! await multiBlobWebView.evaluateJavaScript("window.__missavObservedHLS()", in: nil, contentWorld: .page) as! [[String: Any]]
+    let multiBlobInspect = try! await multiBlobWebView.callAsyncJavaScript(
+        "return window.missavFilm.inspect(records, 'load');",
+        arguments: ["records": multiBlobRecords],
+        in: nil,
+        contentWorld: .defaultClient
+    ) as! [String: Any]
+    precondition((multiBlobInspect["url"] as? String) == "https://static.worldstatic.com/uc/1080/index.txt",
+                 "Active <video> blobUrl must win over later-created raw Blob, got: \(multiBlobInspect)")
+
+    // 17. Catalog.js detail SSR media extraction (single-request fast-start: uncensored default + subtitles + streamtape filtered)
+    let ssrDetailHTML = """
+    <html><head>
+      <meta property="og:title" content="BF-597 详情标题 | GetAV" />
+    </head><body>
+      <main>
+        <h1>BF-597 详情标题</h1>
+        <a href="https://getav.live/zh/stars/eimi">深田咏美</a>
+      </main>
+      <script>
+        self.__next_f = self.__next_f || [];
+        self.__next_f.push([1, "1:[\\"$\\",\\"div\\",null,{\\"movie\\":{\\"subtitles\\":[{\\"path\\":\\"https://static.worldstatic.com/subtitles/BF-597/en.vtt\\"},{\\"path\\":\\"https://static.worldstatic.com/subtitles/BF-597/refined/zh.vtt\\"}],\\"videoSources\\":[{\\"id\\":\\"1\\",\\"source\\":\\"tiktok\\",\\"type\\":\\"raw_1080p\\",\\"url\\":\\"https://static.worldstatic.com/cdn/assets/deliveries/v2/raw1080/index.txt?t=1\\\\u0026e=9\\",\\"priority\\":25},{\\"id\\":\\"2\\",\\"source\\":\\"tiktok\\",\\"type\\":\\"uc-u_480p\\",\\"url\\":\\"https://static.worldstatic.com/cdn/assets/deliveries/v2/uc480/index.txt?t=2\\\\u0026e=9\\",\\"priority\\":40},{\\"id\\":\\"3\\",\\"source\\":\\"tiktok\\",\\"type\\":\\"uc-u_1080p\\",\\"url\\":\\"https://static.worldstatic.com/cdn/assets/deliveries/v2/uc1080/index.txt?t=3\\\\u0026e=9\\",\\"priority\\":45},{\\"id\\":\\"4\\",\\"source\\":\\"streamtape\\",\\"type\\":\\"raw_1080p\\",\\"url\\":\\"https://streamtape.com/e/bad\\",\\"priority\\":10}]}}]"]);
+      </script>
+    </body></html>
+    """
+    let ssrDetailRes = await runInert(ssrDetailHTML, mode: "detail", href: "https://getav.live/zh/videos/bf-597")
+    let ssrDetailObj = ssrDetailRes["detail"] as? [String: Any]
+    precondition((ssrDetailObj?["hasRelatedSection"] as? Bool) == false, "Detail without related section must report hasRelatedSection=false")
+    let ssrMedia = ssrDetailObj?["media"] as? [String: Any]
+    precondition((ssrMedia?["url"] as? String) == "https://static.worldstatic.com/cdn/assets/deliveries/v2/uc1080/index.txt?t=3&e=9",
+                 "SSR detail media must default to uncensored 1080p: \(ssrMedia ?? [:])")
+    let ssrLineIDs = (ssrMedia?["sourceLines"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    precondition(ssrLineIDs == ["cracked", "original"], "Expected SSR sourceLines [cracked, original], got: \(ssrLineIDs)")
+    let ssrSubs = ssrMedia?["subtitles"] as? [[String: Any]] ?? []
+    precondition((ssrSubs.first?["label"] as? String) == "AI 精校中字", "Expected AI 精校中字 first in SSR subtitles, got: \(ssrSubs)")
+
+    print("[PASS] GetAV Catalog.js, FilmMedia.js, Actors & Listing Filters regression suite (all 17 groups, incl. production Swift models)")
 }
 
 var completed = false

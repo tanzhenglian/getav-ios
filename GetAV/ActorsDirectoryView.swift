@@ -2116,7 +2116,6 @@ struct ActorsDirectoryView: View {
         .animation(.snappy(duration: 0.22), value: store.incrementalNotice)
         .navigationTitle(link.name)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
         .sheet(isPresented: $showingFilters) {
             ActorFilterSheet(initialFilters: store.filters) { updated in
                 store.applyFilters(updated)
