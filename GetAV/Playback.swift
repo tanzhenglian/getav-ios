@@ -645,6 +645,13 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         }
     }
 
+    private var highestFixedQuality: VideoQualityOption? {
+        rawVariants.max { lhs, rhs in
+            if lhs.height != rhs.height { return lhs.height < rhs.height }
+            return lhs.bandwidth < rhs.bandwidth
+        }
+    }
+
     private func activateResolvedMedia(
         source: FilmSource,
         tracks: [SubtitleTrack],
@@ -658,26 +665,51 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
         selectedSourceLine = lines.first
         rawVariants = fixedVariants
         qualityOptions = options
-        // 多清晰度时默认启用「自动（自适应）」由 AVPlayer 根据实际吞吐升降档，同时保留手动选择固定 1080p/4K
-        let defaultChoice = options.first(where: { $0.isAuto })
-            ?? fixedVariants.first
-            ?? options.first(where: { $0.url == source.url })
-            ?? options.first
+        // 投屏大屏时优先直出最高固定清晰度（单档），避免电视锁死低档或同时拉多档；本机观看默认「自动（自适应）」。
+        let castingAtStart = isExternalOutputActive
+        let defaultChoice: VideoQualityOption? = if castingAtStart, let best = highestFixedQuality {
+            best
+        } else {
+            options.first(where: { $0.isAuto })
+                ?? fixedVariants.first
+                ?? options.first(where: { $0.url == source.url })
+                ?? options.first
+        }
         selectedQuality = defaultChoice
-        PlaybackDiag.log("ACTIVATE line=\(selectedSourceLine?.label ?? "-") q=\(defaultChoice?.label ?? "-") abr=\(source.syntheticMasterPlaylist != nil) variants=\(fixedVariants.count) lines=\(lines.count) subs=\(tracks.count)")
-        self.source = source
+        let resolvedSource: FilmSource
+        if castingAtStart, let best = defaultChoice, !best.isAuto, source.syntheticMasterPlaylist != nil {
+            var updatedOrigins = source.origins
+            updatedOrigins.insert(FilmSource.origin(best.url))
+            var updatedPlaylists = source.playlists
+            updatedPlaylists.insert(best.url)
+            resolvedSource = FilmSource(
+                url: best.url,
+                page: source.page,
+                userAgent: source.userAgent,
+                referrerPolicy: source.referrerPolicy,
+                cors: source.cors,
+                origins: updatedOrigins,
+                cookies: source.cookies,
+                playlists: updatedPlaylists,
+                syntheticMasterPlaylist: nil
+            )
+        } else {
+            resolvedSource = source
+        }
+        PlaybackDiag.log("ACTIVATE line=\(selectedSourceLine?.label ?? "-") q=\(defaultChoice?.label ?? "-") abr=\(resolvedSource.syntheticMasterPlaylist != nil) variants=\(fixedVariants.count) lines=\(lines.count) subs=\(tracks.count)")
+        self.source = resolvedSource
         if excerptLength == nil, let firstTrack = tracks.first {
             selectSubtitleTrack(firstTrack)
         }
 
-        let needsRelay = renewals > 0 || isExternalOutputActive ||
-            source.syntheticMasterPlaylist != nil ||
-            source.url.pathExtension.lowercased() != "m3u8"
+        let needsRelay = renewals > 0 || castingAtStart ||
+            resolvedSource.syntheticMasterPlaylist != nil ||
+            resolvedSource.url.pathExtension.lowercased() != "m3u8"
         if needsRelay {
-            connectRelay(source, preferLAN: isExternalOutputActive)
+            connectRelay(resolvedSource, preferLAN: castingAtStart)
             return
         }
-        installDirect(source, resumeAt: resumeTime)
+        installDirect(resolvedSource, resumeAt: resumeTime)
     }
 
     private func makeSource(from ssr: FilmSSRMedia) async -> (FilmSource, [SubtitleTrack], [VideoQualityOption], [VideoQualityOption], [VideoSourceLine])? {
@@ -1425,6 +1457,13 @@ final class Playback: WebSession, ObservableObject, WKScriptMessageHandler, WKHT
             return
         }
         guard let source else { return }
+        // 进入隔空播放且仍处于「自动」多码率模式时，自动切到最高固定清晰度单档直出，避免电视锁死低档或同时拉多档。
+        if selectedQuality?.isAuto == true, let best = highestFixedQuality {
+            selectedQuality = best
+            PlaybackDiag.log("AIRPLAY_QUALITY_UPGRADE q=\(best.label)")
+            installQualitySource(url: best.url, syntheticMaster: nil, basedOn: source, seamless: mode == .native)
+            return
+        }
         if let relay {
             guard !usingLANRelay, let lanURL = relay.entryURL(preferLAN: true), lanURL.host != "127.0.0.1" else { return }
             usingLANRelay = true

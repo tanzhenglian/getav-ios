@@ -225,14 +225,21 @@ struct FilmDetail: View {
                     }
                     Spacer()
                     offlineCacheButton
+                    let isFavorited = library.contains(film)
                     Button { library.toggle(film) } label: {
-                        Label(library.contains(film) ? "已收藏" : "收藏",
-                              systemImage: library.contains(film) ? "heart.fill" : "heart")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(library.contains(film) ? rose : .primary)
+                        HStack(spacing: 5) {
+                            Image(systemName: isFavorited ? "heart.fill" : "heart")
+                                .foregroundStyle(isFavorited ? rose : .primary)
+                            Text("收藏")
+                                .foregroundStyle(.primary)
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.glass)
                     .controlSize(.small)
+                    .accessibilityLabel(isFavorited ? "已收藏" : "收藏")
                 }
 
                 Button {
